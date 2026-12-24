@@ -29,6 +29,12 @@ create index if not exists taxo_analyses_status_idx on public.taxo_analyses (sta
 
 alter table public.taxo_analyses enable row level security;
 
+-- Les nouveaux projets Supabase n'accordent plus de droits par défaut sur les tables :
+-- on les donne explicitement à la seule clé secrète (service_role).
+grant usage on schema public to service_role;
+grant select, insert, update, delete on public.taxo_analyses to service_role;
+revoke all on public.taxo_analyses from anon, authenticated;
+
 -- Aucune politique pour anon/authenticated : la table est fermée à tout le monde
 -- sauf à la clé secrète (service_role), qui contourne ces règles.
 
