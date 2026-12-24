@@ -1,0 +1,78 @@
+name: Moteur de calcul
+
+# Vérifie toutes les 10 minutes s'il y a une analyse en attente dans Supabase.
+# Les journaux de ce dépôt public n'affichent que l'identifiant de la tâche :
+# les génomes et résultats restent dans Supabase (privé).
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+    steps:
+      - name: Analyse en attente ?
+        id: check
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "Secrets SUPABASE_URL / SUPABASE_KEY manquants (Settings > Secrets and variables > Actions)"; exit 1
+          fi
+          AUTH=()
+          case "$SUPABASE_KEY" in eyJ*) AUTH=(-H "Authorization: Bearer $SUPABASE_KEY");; esac
+          n=$(curl -s "$SUPABASE_URL/rest/v1/taxo_analyses?select=id&status=in.(queued,tygs_queued)&limit=1" \
+               -H "apikey: $SUPABASE_KEY" "${AUTH[@]}" | grep -c '"id"' || true)
+          echo "pending=$n" >> "$GITHUB_OUTPUT"
+          echo "En attente : $n"
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.pending != '0'
+
+      - uses: mamba-org/setup-micromamba@v2
+        if: steps.check.outputs.pending != '0'
+        with:
+          environment-file: pipeline/environment.yml
+          environment-name: taxogenomics
+          cache-environment: true
+          cache-downloads: true
+
+      - name: Cache EasyCGTree
+        if: steps.check.outputs.pending != '0'
+        uses: actions/cache@v4
+        with:
+          path: tools
+          key: easycgtree-v4.2
+
+      - name: Calcul
+        if: steps.check.outputs.pending != '0'
+        shell: micromamba-shell {0}
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TAXO_WORK: ${{ runner.temp }}/taxo
+        run: python worker/worker.py
+
+  # Les tâches planifiées d'un dépôt public sont désactivées après 60 jours sans activité :
+  # un petit commit mensuel les garde en vie.
+  keepalive:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Garder le dépôt actif
+        run: |
+          f=.github/keepalive
+          last=$(cat "$f" 2>/dev/null || echo 0)
+          now=$(date +%s)
+          if [ $((now - last)) -gt 2160000 ]; then
+            echo "$now" > "$f"
+            git config user.name "taxogenomics-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add "$f" && git commit -m "keepalive" && git push
+          fi
