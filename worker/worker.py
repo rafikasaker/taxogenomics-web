@@ -101,7 +101,13 @@ def write_config(job, workdir):
         "max_articles": int(o.get("max_articles") or 300),
         "download_open_access_pdf": bool(o.get("download_pdf", True)),
         "easycgtree_dir": str(ROOT / "tools" / "EasyCGTree"),
-        "core_hmm": "bac120",
+        "core_hmm": o.get("core_hmm") or "bac120",
+        "core_tree": o.get("core_tree") or "sm",
+        "core_tree_app": o.get("core_tree_app") or "fasttree",
+        "core_trim": o.get("core_trim") or "strict",
+        "heatmap_decimals": int(o.get("heatmap_decimals") or 0),
+        "chemotax_genera": o.get("chemotax_genera") or "",
+        "chemotax_max_per_genus": int(o.get("chemotax_max_per_genus") or 40),
         "user_genomes_dir": str(workdir / "mes_genomes"),
         "user_genomes_closest_only": bool(o.get("user_genomes_closest_only", False)),
         "authors": o.get("authors") or "",
@@ -204,7 +210,7 @@ def upload_results(aid, base):
     files = []
     prefix = f"results/{aid}"
     wanted = []
-    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM"):
+    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM", "09_Chemotaxonomy"):
         wanted += [p for p in (base / sub).glob("*") if p.is_file() and not p.name.endswith(".log")]
     wanted += [p for p in (base / "05_ANI_AAI").glob("*") if p.suffix in (".tsv", ".xlsx", ".png")]
     wanted += [p for p in (base / "03_Articles").glob("*") if p.is_file()]
