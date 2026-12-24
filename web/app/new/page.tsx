@@ -5,7 +5,7 @@ import { parseLpsn } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
 
 type Up = { path: string; name: string; size: number };
-type G = { file: File; progress: number; done?: Up; error?: string; role: "strain" | "outgroup"; sanger?: File; sangerDone?: Up };
+type G = { file: File; progress: number; done?: Up; error?: string; role: "strain" | "outgroup"; sanger?: File; sangerDone?: Up; bvbrc?: File; bvbrcDone?: Up };
 
 const stem = (n: string) => n.replace(/\.(fasta|fa|fna|fas)(\.gz)?$/i, "").replace(/^(outgroup|og)[_\-\s]+/i, "").replace(/[^A-Za-z0-9._-]+/g, "_");
 
@@ -29,6 +29,12 @@ export default function NewAnalysis() {
   const [corr, setCorr] = useState("");
   const [corrName, setCorrName] = useState("");
   const [epithet, setEpithet] = useState("");
+  const [decimals, setDecimals] = useState(0);
+  const [coreTree, setCoreTree] = useState("sm");
+  const [coreApp, setCoreApp] = useState("fasttree");
+  const [coreHmm, setCoreHmm] = useState("bac120");
+  const [coreTrim, setCoreTrim] = useState("strict");
+  const [chemoGenera, setChemoGenera] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const parsed = useMemo(() => parseLpsn(url), [url]);
@@ -69,6 +75,16 @@ export default function NewAnalysis() {
           }
           uploaded.push({ ...s16, name: `${base}_16S.fasta` });
         }
+        if (g.bvbrc && g.role === "strain") {
+          let bv = g.bvbrcDone;
+          if (!bv) {
+            bv = await uploadFile(g.bvbrc, "genome");
+            const r2 = bv;
+            setGenomes((all) => all.map((x, j) => (j === i ? { ...x, bvbrcDone: r2 } : x)));
+          }
+          const ext = (g.bvbrc.name.match(/\.(tsv|csv|txt|xlsx|xls)$/i)?.[1] ?? "tsv").toLowerCase();
+          uploaded.push({ ...bv, name: `${base}_BVBRC.${ext}` });
+        }
       }
       const r = await fetch("/api/analyses", {
         method: "POST",
@@ -87,6 +103,9 @@ export default function NewAnalysis() {
             corresponding_email: corr || undefined,
             corresponding_author: corrName || undefined,
             new_species_epithet: epithet || undefined,
+            heatmap_decimals: decimals,
+            core_tree: coreTree, core_tree_app: coreApp, core_hmm: coreHmm, core_trim: coreTrim,
+            chemotax_genera: chemoGenera || undefined,
           },
         }),
       });
@@ -179,6 +198,14 @@ export default function NewAnalysis() {
                       onChange={(e) => { const f = e.target.files?.[0]; if (f) setGenomes((all) => all.map((x, j) => (j === i ? { ...x, sanger: f, sangerDone: undefined } : x))); }} />
                   </label>
                 )}
+                {g.role === "strain" && (
+                  <label className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs ring-1 ${g.bvbrc ? "bg-emerald-50 text-emerald-800 ring-emerald-200" : "bg-white text-slate-600 ring-slate-200 hover:bg-slate-50"}`}
+                    title="Export de l'annotation BV-BRC (onglet Features, .tsv/.csv/.xlsx) : nécessaire pour la chimiotaxonomie">
+                    {g.bvbrc ? `BV-BRC : ${g.bvbrc.name}` : "+ Annotation BV-BRC"}
+                    <input type="file" className="hidden" accept=".tsv,.csv,.txt,.xlsx,.xls" disabled={busy}
+                      onChange={(e) => { const f = e.target.files?.[0]; if (f) setGenomes((all) => all.map((x, j) => (j === i ? { ...x, bvbrc: f, bvbrcDone: undefined } : x))); }} />
+                  </label>
+                )}
                 <span className="text-xs text-slate-400">{(g.file.size / 1e6).toFixed(1)} Mo</span>
                 {g.progress > 0 && (
                   <span className="w-24 overflow-hidden rounded-full bg-slate-100">
@@ -243,6 +270,49 @@ export default function NewAnalysis() {
           <div className="sm:col-span-2">
             <label className="label">Épithète de la nouvelle espèce (si l&apos;un de vos génomes est une espèce nouvelle)</label>
             <input className="input" placeholder="ex. sabaoui  →  Genre sabaoui sp. nov." value={epithet} onChange={(e) => setEpithet(e.target.value.trim())} />
+          </div>
+          <div>
+            <label className="label">Valeurs de la heatmap ANI/AAI</label>
+            <select className="input" value={decimals} onChange={(e) => setDecimals(Number(e.target.value))}>
+              <option value={0}>Sans décimale (95)</option>
+              <option value={1}>1 décimale (95.3)</option>
+              <option value={2}>2 décimales (95.32)</option>
+            </select>
+          </div>
+          <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
+            <div className="mb-2 text-sm font-semibold">Arbre du core génome (EasyCGTree)</div>
+            <div className="grid gap-3 sm:grid-cols-4">
+              <label className="text-xs text-slate-600">Méthode
+                <select className="input mt-1" value={coreTree} onChange={(e) => setCoreTree(e.target.value)}>
+                  <option value="sm">Supermatrice (défaut)</option>
+                  <option value="st">Supertree (ASTRAL)</option>
+                  <option value="cs">Arbre consensus</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Programme
+                <select className="input mt-1" value={coreApp} onChange={(e) => setCoreApp(e.target.value)}>
+                  <option value="fasttree">FastTree (défaut, rapide)</option>
+                  <option value="iqtree">IQ-TREE (plus long)</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Jeu de gènes
+                <select className="input mt-1" value={coreHmm} onChange={(e) => setCoreHmm(e.target.value)}>
+                  {["bac120", "ubcg2", "ubcg1", "bac52", "rp1", "rp2", "essential", "uacg"].map((h) => <option key={h} value={h}>{h}{h === "bac120" ? " (défaut)" : ""}</option>)}
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Nettoyage trimAl
+                <select className="input mt-1" value={coreTrim} onChange={(e) => setCoreTrim(e.target.value)}>
+                  <option value="strict">strict (défaut)</option>
+                  <option value="gappyout">gappyout</option>
+                  <option value="strictplus">strictplus</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="label">Chimiotaxonomie : genres voisins à comparer (facultatif)</label>
+            <input className="input" placeholder="ex. Saccharopolyspora, Lentzea, Saccharothrix, Nocardiopsis" value={chemoGenera} onChange={(e) => setChemoGenera(e.target.value)} />
+            <p className="hint mt-1">Le genre étudié est ajouté automatiquement. Pour vos souches, joignez leur annotation BV-BRC (bouton « + Annotation BV-BRC »). Laisser vide pour ne pas faire cette analyse.</p>
           </div>
         </div>
       </details>
