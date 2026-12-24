@@ -1,0 +1,259 @@
+"use client";
+import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { parseLpsn } from "@/lib/steps";
+import { uploadFile } from "@/lib/upload";
+
+type Up = { path: string; name: string; size: number };
+type G = { file: File; progress: number; done?: Up; error?: string; role: "strain" | "outgroup"; sanger?: File; sangerDone?: Up };
+
+const stem = (n: string) => n.replace(/\.(fasta|fa|fna|fas)(\.gz)?$/i, "").replace(/^(outgroup|og)[_\-\s]+/i, "").replace(/[^A-Za-z0-9._-]+/g, "_");
+
+const EXAMPLES = [
+  { label: "Genre Deinococcus", url: "https://lpsn.dsmz.de/genus/deinococcus" },
+  { label: "Espèce Arthrobacter parietis", url: "https://lpsn.dsmz.de/species/arthrobacter-parietis" },
+  { label: "Petit genre (test) Glutamicibacter", url: "https://lpsn.dsmz.de/genus/glutamicibacter" },
+];
+
+export default function NewAnalysis() {
+  const router = useRouter();
+  const [url, setUrl] = useState("");
+  const [genomes, setGenomes] = useState<G[]>([]);
+  const [nClosest, setNClosest] = useState(20);
+  const [closestOnly, setClosestOnly] = useState(false);
+  const [synonyms, setSynonyms] = useState(false);
+  const [pdf, setPdf] = useState(true);
+  const [email, setEmail] = useState("");
+  const [authors, setAuthors] = useState("");
+  const [affil, setAffil] = useState("");
+  const [corr, setCorr] = useState("");
+  const [corrName, setCorrName] = useState("");
+  const [epithet, setEpithet] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const parsed = useMemo(() => parseLpsn(url), [url]);
+
+  function addFiles(list: FileList | null) {
+    if (!list) return;
+    const ok = Array.from(list).filter((f) => /\.(fasta|fa|fna|fas)(\.gz)?$/i.test(f.name));
+    setGenomes((g) => [...g, ...ok.map((file) => ({ file, progress: 0, role: (/^(outgroup|og)[_\-\s]/i.test(file.name) ? "outgroup" : "strain") as G["role"] }))]);
+    if (ok.length < list.length) setErr("Certains fichiers ont été ignorés : seuls les FASTA (.fasta, .fa, .fna) sont acceptés.");
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!parsed) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const uploaded = [];
+      if (genomes.filter((g) => g.role === "outgroup").length > 1) throw new Error("Un seul groupe externe (outgroup) possible.");
+      for (let i = 0; i < genomes.length; i++) {
+        const g = genomes[i];
+        const base = stem(g.file.name);
+        let res = g.done;
+        if (!res) {
+          res = await uploadFile(g.file, "genome", (p) =>
+            setGenomes((all) => all.map((x, j) => (j === i ? { ...x, progress: p } : x))));
+          const r0 = res;
+          setGenomes((all) => all.map((x, j) => (j === i ? { ...x, progress: 1, done: r0 } : x)));
+        }
+        // le rôle est porté par le nom du fichier lu par le moteur de calcul
+        uploaded.push({ ...res, name: g.role === "outgroup" ? `OUTGROUP_${base}.fasta` : `${base}.fasta` });
+        if (g.sanger && g.role === "strain") {
+          let s16 = g.sangerDone;
+          if (!s16) {
+            s16 = await uploadFile(g.sanger, "genome");
+            const r1 = s16;
+            setGenomes((all) => all.map((x, j) => (j === i ? { ...x, sangerDone: r1 } : x)));
+          }
+          uploaded.push({ ...s16, name: `${base}_16S.fasta` });
+        }
+      }
+      const r = await fetch("/api/analyses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          lpsn_url: url,
+          user_genomes: uploaded,
+          options: {
+            n_closest: nClosest,
+            user_genomes_closest_only: closestOnly,
+            include_lpsn_synonyms: synonyms,
+            download_pdf: pdf,
+            email: email || undefined,
+            authors: authors || undefined,
+            affiliations: affil || undefined,
+            corresponding_email: corr || undefined,
+            corresponding_author: corrName || undefined,
+            new_species_epithet: epithet || undefined,
+          },
+        }),
+      });
+      const js = await r.json();
+      if (!r.ok) throw new Error(js.error ?? "Création impossible");
+      router.push(`/a/${js.id}`);
+    } catch (e2) {
+      setErr((e2 as Error).message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="mx-auto max-w-3xl space-y-6">
+      <div>
+        <h1 className="font-serif text-3xl font-semibold text-slate-900">Nouvelle analyse</h1>
+        <p className="mt-1 text-slate-500">Seul le lien LPSN est obligatoire. Le reste est facultatif.</p>
+      </div>
+
+      <section className="card p-6">
+        <div className="flex items-center gap-3">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-700 text-sm font-bold text-white">1</span>
+          <h2 className="text-lg font-semibold">Le rang taxonomique à étudier</h2>
+        </div>
+        <label className="label mt-5" htmlFor="url">Lien LPSN</label>
+        <input id="url" className="input font-mono" placeholder="https://lpsn.dsmz.de/genus/deinococcus"
+          value={url} onChange={(e) => setUrl(e.target.value)} />
+        {url && !parsed && <p className="mt-2 text-sm text-rose-600">Ce n&apos;est pas un lien LPSN de genre, famille ou espèce.</p>}
+        {parsed && (
+          <div className="mt-3 rounded-xl bg-teal-50 px-4 py-3 text-sm text-teal-900 ring-1 ring-teal-200">
+            <b>{parsed.rank}</b> <i>{parsed.name}</i> —{" "}
+            {parsed.kind === "species"
+              ? `l'espèce et ses ${nClosest} plus proches voisines (ANI) seront analysées.`
+              : parsed.kind === "genus"
+                ? "toutes les espèces du genre seront analysées."
+                : "tous les genres de ce rang seront analysés."}
+          </div>
+        )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          {EXAMPLES.map((x) => (
+            <button type="button" key={x.url} onClick={() => setUrl(x.url)}
+              className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-200">
+              {x.label}
+            </button>
+          ))}
+        </div>
+        <p className="hint mt-3">Sur lpsn.dsmz.de, ouvrez la page du genre ou de l&apos;espèce et copiez l&apos;adresse du navigateur.</p>
+      </section>
+
+      <section className="card p-6">
+        <div className="flex items-center gap-3">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-700 text-sm font-bold text-white">2</span>
+          <h2 className="text-lg font-semibold">Vos propres génomes <span className="text-sm font-normal text-slate-400">(facultatif)</span></h2>
+        </div>
+        <p className="mt-2 text-sm text-slate-500">
+          Vos souches (génomes FASTA), nommées <code className="rounded bg-slate-100 px-1">Genre_sp_SOUCHE.fasta</code> : ce nom apparaît
+          dans les figures. Pour chaque souche, ajoutez si possible son <b>16S Sanger</b> (bouton « + 16S Sanger ») : il sera utilisé
+          en priorité pour les arbres 16S. Vous pouvez aussi déposer le génome du <b>groupe externe</b> et le marquer « Outgroup »
+          (nom : <code className="rounded bg-slate-100 px-1">Genre_espece_SOUCHE_GCA_xxxxxxxxx.x.fasta</code>) : il remplacera celui
+          choisi automatiquement. Les souches types du genre sont ajoutées automatiquement depuis le lien LPSN ;
+          tous ces génomes sont inclus dans toutes les analyses.
+        </p>
+        <label className="mt-4 flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 px-6 py-8 text-center hover:border-teal-500 hover:bg-teal-50/40"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => { e.preventDefault(); addFiles(e.dataTransfer.files); }}>
+          <span className="text-3xl">🧬</span>
+          <span className="mt-2 text-sm font-medium text-slate-700">Glissez vos fichiers ici ou cliquez pour choisir</span>
+          <span className="text-xs text-slate-400">.fasta · .fa · .fna (éventuellement .gz)</span>
+          <input type="file" multiple className="hidden" accept=".fasta,.fa,.fna,.fas,.gz" onChange={(e) => addFiles(e.target.files)} />
+        </label>
+        {genomes.length > 0 && (
+          <ul className="mt-4 divide-y divide-slate-100 rounded-xl ring-1 ring-slate-200">
+            {genomes.map((g, i) => (
+              <li key={i} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
+                <span className="min-w-40 flex-1 truncate font-mono">{g.file.name}</span>
+                <span className="flex overflow-hidden rounded-lg text-xs ring-1 ring-slate-200">
+                  {(["strain", "outgroup"] as const).map((r) => (
+                    <button type="button" key={r} disabled={busy}
+                      onClick={() => setGenomes((all) => all.map((x, j) => (j === i ? { ...x, role: r } : r === "outgroup" && x.role === "outgroup" ? { ...x, role: "strain" } : x)))}
+                      className={`px-2.5 py-1 ${g.role === r ? (r === "outgroup" ? "bg-violet-600 text-white" : "bg-teal-700 text-white") : "bg-white text-slate-600 hover:bg-slate-50"}`}>
+                      {r === "strain" ? "Ma souche" : "Outgroup"}
+                    </button>
+                  ))}
+                </span>
+                {g.role === "strain" && (
+                  <label className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs ring-1 ${g.sanger ? "bg-emerald-50 text-emerald-800 ring-emerald-200" : "bg-white text-slate-600 ring-slate-200 hover:bg-slate-50"}`}
+                    title="Séquence 16S obtenue par Sanger : utilisée en priorité pour les arbres 16S">
+                    {g.sanger ? `16S Sanger : ${g.sanger.name}` : "+ 16S Sanger"}
+                    <input type="file" className="hidden" accept=".fasta,.fa,.fas,.seq,.txt" disabled={busy}
+                      onChange={(e) => { const f = e.target.files?.[0]; if (f) setGenomes((all) => all.map((x, j) => (j === i ? { ...x, sanger: f, sangerDone: undefined } : x))); }} />
+                  </label>
+                )}
+                <span className="text-xs text-slate-400">{(g.file.size / 1e6).toFixed(1)} Mo</span>
+                {g.progress > 0 && (
+                  <span className="w-24 overflow-hidden rounded-full bg-slate-100">
+                    <span className="block h-1.5 bg-teal-600" style={{ width: `${Math.round(g.progress * 100)}%` }} />
+                  </span>
+                )}
+                {!busy && (
+                  <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setGenomes((all) => all.filter((_, j) => j !== i))}>✕</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {genomes.length > 0 && (
+          <label className="mt-4 flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={closestOnly} onChange={(e) => setClosestOnly(e.target.checked)} />
+            <span>Ne garder que les <b>{nClosest}</b> espèces les plus proches de mes génomes <span className="text-slate-400">(utile pour un grand genre)</span></span>
+          </label>
+        )}
+      </section>
+
+      <details className="card p-6 group">
+        <summary className="flex cursor-pointer list-none items-center gap-3">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-200 text-sm font-bold text-slate-600">3</span>
+          <h2 className="text-lg font-semibold">Options et auteurs <span className="text-sm font-normal text-slate-400">(facultatif)</span></h2>
+          <span className="ml-auto text-slate-400 group-open:rotate-180 transition">▾</span>
+        </summary>
+        <div className="mt-5 grid gap-5 sm:grid-cols-2">
+          <div>
+            <label className="label">Nombre d&apos;espèces voisines</label>
+            <input type="number" min={5} max={60} className="input" value={nClosest} onChange={(e) => setNClosest(Number(e.target.value))} />
+            <p className="hint">Pour un lien d&apos;espèce ou vos génomes (20 comme dans l&apos;article <i>Arthrobacter</i>).</p>
+          </div>
+          <div>
+            <label className="label">E-mail (pour NCBI)</label>
+            <input type="email" className="input" placeholder="vous@universite.dz" value={email} onChange={(e) => setEmail(e.target.value)} />
+          </div>
+          <label className="flex items-start gap-2 text-sm sm:col-span-2">
+            <input type="checkbox" className="mt-0.5" checked={synonyms} onChange={(e) => setSynonyms(e.target.checked)} />
+            Inclure les espèces que le LPSN classe déjà comme synonymes
+          </label>
+          <label className="flex items-start gap-2 text-sm sm:col-span-2">
+            <input type="checkbox" className="mt-0.5" checked={pdf} onChange={(e) => setPdf(e.target.checked)} />
+            Télécharger les PDF des articles en accès libre
+          </label>
+          <div className="sm:col-span-2">
+            <label className="label">Auteurs du manuscrit</label>
+            <input className="input" placeholder="Nom A1, Nom B2, Nom C1,*" value={authors} onChange={(e) => setAuthors(e.target.value)} />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="label">Affiliations (une par ligne)</label>
+            <textarea className="input min-h-20" placeholder={"1 Laboratoire …, Université …, Ville, Pays"} value={affil} onChange={(e) => setAffil(e.target.value)} />
+          </div>
+          <div>
+            <label className="label">Nom de l&apos;auteur correspondant</label>
+            <input className="input" placeholder="Prénom Nom" value={corrName} onChange={(e) => setCorrName(e.target.value)} />
+          </div>
+          <div>
+            <label className="label">E-mail de l&apos;auteur correspondant</label>
+            <input type="email" className="input" value={corr} onChange={(e) => setCorr(e.target.value)} />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="label">Épithète de la nouvelle espèce (si l&apos;un de vos génomes est une espèce nouvelle)</label>
+            <input className="input" placeholder="ex. sabaoui  →  Genre sabaoui sp. nov." value={epithet} onChange={(e) => setEpithet(e.target.value.trim())} />
+          </div>
+        </div>
+      </details>
+
+      {err && <p className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 ring-1 ring-rose-200">{err}</p>}
+      <div className="flex items-center justify-between gap-4">
+        <p className="text-xs text-slate-500">Le calcul démarre en général dans les 10 à 20 minutes, puis dure de 30 min à quelques heures.</p>
+        <button className="btn-primary px-6 py-3 text-base" disabled={!parsed || busy}>
+          {busy ? "Envoi en cours…" : "Lancer l'analyse"}
+        </button>
+      </div>
+    </form>
+  );
+}

@@ -1,0 +1,62 @@
+export const STEPS: { key: string; label: string; detail: string }[] = [
+  { key: "lpsn", label: "LPSN", detail: "Espèces, souches types, 16S et publications" },
+  { key: "genomes", label: "Génomes", detail: "Téléchargement NCBI (souches types)" },
+  { key: "rrna16s", label: "16S rRNA", detail: "Séquences déposées et extraites des génomes" },
+  { key: "articles", label: "Articles", detail: "Descriptions d'espèces (sp. nov.) et PDF libres" },
+  { key: "ani", label: "ANI / AAI", detail: "FastANI, FastAAI, heatmap, paires candidates" },
+  { key: "trees16s", label: "Arbres 16S", detail: "ML, NJ et MP, 1000 bootstraps" },
+  { key: "coretree", label: "Core génome", detail: "bac120 · EasyCGTree · FastTree" },
+  { key: "tygs", label: "TYGS", detail: "dDDH et arbre GBDP" },
+  { key: "figures", label: "Figures", detail: "PNG, PDF et SVG (Inkscape)" },
+  { key: "tables", label: "Tableaux", detail: "Tables 1–4 au format IJSEM" },
+  { key: "article", label: "Manuscrit", detail: "Manuscrit IJSEM + méthodologie (.docx)" },
+];
+
+export const STATUS: Record<string, { label: string; tone: string }> = {
+  queued: { label: "En file d'attente", tone: "bg-amber-100 text-amber-800 ring-amber-200" },
+  running: { label: "Calcul en cours", tone: "bg-sky-100 text-sky-800 ring-sky-200" },
+  waiting_tygs: { label: "En attente de TYGS", tone: "bg-violet-100 text-violet-800 ring-violet-200" },
+  tygs_queued: { label: "Intégration TYGS en attente", tone: "bg-amber-100 text-amber-800 ring-amber-200" },
+  done: { label: "Terminée", tone: "bg-emerald-100 text-emerald-800 ring-emerald-200" },
+  error: { label: "Erreur", tone: "bg-rose-100 text-rose-800 ring-rose-200" },
+};
+
+export type FileRef = { path: string; name: string; folder: string; size: number };
+
+export type Analysis = {
+  id: string;
+  created_at: string;
+  title: string;
+  lpsn_url: string;
+  options: Record<string, unknown>;
+  user_genomes: { name: string; path: string; size: number }[];
+  status: string;
+  step: string | null;
+  steps_done: string[];
+  log: string;
+  error: string | null;
+  results: {
+    interpretation?: Record<string, string>[];
+    paires?: Record<string, string>[];
+    genomes?: Record<string, string>[];
+    ogri_tables?: Record<string, Record<string, string>[]>;
+    files?: FileRef[];
+    n_articles?: number;
+    articles?: { reference: string; year?: string; doi?: string; reason?: string; pdf?: string }[];
+    sources16S?: Record<string, string>[];
+    n_pdf?: number;
+    tygs_links?: string[];
+    tygs_ok?: boolean;
+  } | null;
+  tygs_url: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export function parseLpsn(url: string) {
+  const m = url.trim().match(/lpsn\.dsmz\.de\/(genus|family|species|order|class)\/([a-z0-9-]+)/i);
+  if (!m) return null;
+  const rank = { genus: "Genre", family: "Famille", species: "Espèce", order: "Ordre", class: "Classe" }[m[1].toLowerCase()]!;
+  const name = m[2].replace(/-/g, " ");
+  return { rank, kind: m[1].toLowerCase(), name: name.charAt(0).toUpperCase() + name.slice(1) };
+}

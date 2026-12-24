@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-serif), ui-serif, Georgia, serif;
+}
+
+@utility card { @apply rounded-2xl bg-white ring-1 ring-slate-200/80 shadow-sm; }
+@utility btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed; }
+@utility btn-primary { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed bg-teal-700 text-white hover:bg-teal-800 shadow-sm; }
+@utility btn-ghost { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed bg-white text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50; }
+@utility input { @apply w-full rounded-xl border-0 bg-white px-3.5 py-2.5 text-sm ring-1 ring-slate-300 placeholder:text-slate-400 focus:ring-2 focus:ring-teal-600 outline-none; }
+@utility label { @apply block text-sm font-semibold text-slate-700 mb-1.5; }
+@utility hint { @apply mt-1 text-xs text-slate-500; }
+
+body { @apply bg-slate-50 text-slate-800 antialiased; }

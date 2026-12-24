@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+Moteur de calcul TAXOGENOMICS (exécuté par GitHub Actions).
+
+1. Prend une analyse en attente dans Supabase (fonction taxo_claim).
+2. Télécharge les génomes déposés par l'utilisatrice, écrit config.yaml.
+3. Lance pipeline/taxogenomics.py et publie l'avancement en direct.
+4. Envoie les résultats (figures, tableaux, manuscrit…) dans le stockage Supabase.
+
+Confidentialité : rien n'est écrit dans le journal GitHub (public) sauf l'identifiant
+de la tâche ; le journal détaillé ne va que dans Supabase.
+"""
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+import yaml
+
+SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SB_KEY = os.environ["SUPABASE_KEY"]
+# Nouvelles clés Supabase (sb_secret_…) : en-tête apikey seul ; anciennes clés JWT : apikey + Bearer
+H = {"apikey": SB_KEY}
+if SB_KEY.startswith("eyJ"):
+    H["Authorization"] = f"Bearer {SB_KEY}"
+BUCKET = "taxo"
+ROOT = Path(__file__).resolve().parent.parent
+PIPE = ROOT / "pipeline" / "taxogenomics.py"
+WORK = Path(os.environ.get("TAXO_WORK", "/tmp/taxo_work"))
+RUN_URL = os.environ.get("RUN_URL", "")
+STEP_RE = re.compile(r"--- (?:Étape )?(\w+)")
+MAX_PDF_BYTES = 120 * 1024 * 1024
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def rest(method, path, **kw):
+    r = requests.request(method, f"{SB_URL}/rest/v1/{path}", headers={**H, **kw.pop("headers", {})},
+                         timeout=60, **kw)
+    r.raise_for_status()
+    return r.json() if r.text else None
+
+
+def update(aid, **fields):
+    rest("PATCH", f"taxo_analyses?id=eq.{aid}", json=fields, headers={"Prefer": "return=minimal"})
+
+
+def storage_download(path):
+    r = requests.get(f"{SB_URL}/storage/v1/object/{BUCKET}/{path}", headers=H, timeout=600)
+    r.raise_for_status()
+    return r.content
+
+
+def storage_upload(path, data, ctype="application/octet-stream"):
+    r = requests.post(f"{SB_URL}/storage/v1/object/{BUCKET}/{path}",
+                      headers={**H, "Content-Type": ctype, "x-upsert": "true"}, data=data, timeout=600)
+    if r.status_code >= 300:
+        print(f"  upload refusé ({r.status_code}) pour un fichier", flush=True)
+        return False
+    return True
+
+
+CTYPES = {".png": "image/png", ".pdf": "application/pdf", ".svg": "image/svg+xml",
+          ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          ".tsv": "text/tab-separated-values", ".txt": "text/plain", ".nwk": "text/plain",
+          ".fasta": "text/plain", ".bib": "text/plain", ".zip": "application/zip", ".log": "text/plain",
+          ".json": "application/json", ".html": "text/html"}
+
+
+def claim():
+    rows = rest("POST", "rpc/taxo_claim", json={"p_run_url": RUN_URL})
+    return rows[0] if rows else None
+
+
+def write_config(job, workdir):
+    o = job.get("options") or {}
+    cfg = {
+        "lpsn_url": job["lpsn_url"],
+        "email": o.get("email") or "taxogenomics.pipeline@gmail.com",
+        "output_root": str(workdir),
+        "threads": int(o.get("threads") or os.cpu_count() or 4),
+        "focal_species": o.get("focal_species") or [],
+        "n_closest": int(o.get("n_closest") or 20),
+        "include_lpsn_synonyms": bool(o.get("include_lpsn_synonyms", False)),
+        "outgroup": "auto",
+        "thresholds": {"ani_species": 95.0, "aai_species": 95.0, "dddh_species": 70.0,
+                       "dddh_subspecies": 79.0, "rrna16s_species": 98.65},
+        "bootstrap": 1000, "show_support_min": 70,
+        "max_articles": int(o.get("max_articles") or 300),
+        "download_open_access_pdf": bool(o.get("download_pdf", True)),
+        "easycgtree_dir": str(ROOT / "tools" / "EasyCGTree"),
+        "core_hmm": "bac120",
+        "user_genomes_dir": str(workdir / "mes_genomes"),
+        "user_genomes_closest_only": bool(o.get("user_genomes_closest_only", False)),
+        "authors": o.get("authors") or "",
+        "affiliations": [a for a in (o.get("affiliations") or "").splitlines() if a.strip()],
+        "corresponding_author": o.get("corresponding_author") or "",
+        "corresponding_email": o.get("corresponding_email") or "",
+        "new_species_epithet": o.get("new_species_epithet") or "",
+        "table_max_rows": 30,
+    }
+    f = workdir / "config.yaml"
+    f.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False))
+    return f
+
+
+def fetch_tygs(job, base):
+    """Place les résultats TYGS (lien ou fichier déposé) dans 04_TYGS/resultats."""
+    dest = base / "04_TYGS" / "resultats"
+    dest.mkdir(parents=True, exist_ok=True)
+    if job.get("tygs_file"):
+        name = Path(job["tygs_file"]).name
+        (dest / name).write_bytes(storage_download(job["tygs_file"]))
+    url = (job.get("tygs_url") or "").strip()
+    if url:
+        r = requests.get(url, timeout=120, headers={"User-Agent": "Mozilla/5.0 taxogenomics"})
+        r.raise_for_status()
+        (dest / "tygs_resultats.html").write_bytes(r.content)
+        # tableaux et arbres téléchargeables liés depuis la page
+        for href in set(re.findall(r'href="([^"]+\.(?:csv|xlsx|tsv|nwk|newick|tree|txt))"', r.text, flags=re.I)):
+            u = requests.compat.urljoin(url, href)
+            try:
+                rr = requests.get(u, timeout=60)
+                if rr.ok and len(rr.content) < 20_000_000:
+                    (dest / Path(href).name).write_bytes(rr.content)
+            except Exception:
+                pass
+
+
+def summarise(base):
+    """Résumé JSON des résultats pour l'affichage sur le site."""
+    import pandas as pd
+    out = {}
+
+    def tsv(p, limit=500):
+        try:
+            df = pd.read_csv(p, sep="\t", dtype=str).fillna("")
+            return df.head(limit).to_dict(orient="records")
+        except Exception:
+            return []
+
+    def xlsx(p):
+        try:
+            return pd.read_excel(p, dtype=str).fillna("").to_dict(orient="records")
+        except Exception:
+            return []
+
+    out["interpretation"] = xlsx(base / "07_Tableaux" / "Taxonomic_interpretation.xlsx") or \
+        xlsx(base / "07_Tableaux" / "Interpretation_taxonomique.xlsx")
+    out["paires"] = tsv(base / "05_ANI_AAI" / "paires_candidates_ANI_AAI.tsv")
+    gt = base / "00_Infos" / "jeu_analyse.tsv"
+    if not gt.exists():
+        gt = base / "00_Infos" / "genomes_selectionnes.tsv"
+    keep = ["species", "strain", "assembly", "role", "level", "size_bp", "gc", "contigs", "checkm_completeness", "focal"]
+    out["genomes"] = [{k: r.get(k, "") for k in keep} for r in tsv(gt, 2000)]
+    try:
+        f = base / "07_Tableaux" / "OGRI_tables.xlsx"
+        x = pd.read_excel(f, sheet_name=None, dtype=str, header=[0, 1], index_col=0) if f.exists() else \
+            pd.read_excel(base / "07_Tableaux" / "Tableaux_OGRI.xlsx", sheet_name=None, dtype=str)
+        tabs = {}
+        for k, v in x.items():
+            if isinstance(v.columns, pd.MultiIndex):  # en-tête sur deux lignes (souche | dDDH/ANI/AAI)
+                v = v.reset_index()
+                v.columns = [(a if not str(b) or str(b).startswith("Unnamed") else b) if (str(a).startswith("Unnamed") or a == b or not str(b) or str(b).startswith("Unnamed")) else f"{a} | {b}"
+                             for a, b in [c if isinstance(c, tuple) else (c, c) for c in v.columns]]
+            tabs[k] = v.fillna("").to_dict(orient="records")
+        out["ogri_tables"] = tabs
+    except Exception:
+        out["ogri_tables"] = {}
+    try:
+        bf = base / "03_Articles" / "bibliography.tsv"
+        out["n_articles"] = len(pd.read_csv(bf if bf.exists() else base / "03_Articles" / "bibliographie.tsv", sep="\t"))
+        out["n_pdf"] = len(list((base / "03_Articles" / "PDF").glob("*.pdf")))
+    except Exception:
+        pass
+    try:  # articles (descriptions d'espèces) pour l'onglet Articles
+        bf = base / "03_Articles" / "bibliography.tsv"
+        if bf.exists():
+            bdf = pd.read_csv(bf, sep="\t", dtype=str).fillna("")
+            out["articles"] = bdf[[c for c in ("reference", "year", "doi", "reason", "pdf") if c in bdf.columns]].head(500).to_dict(orient="records")
+    except Exception:
+        pass
+    out["sources16S"] = tsv(base / "02_Sequences_16S_rRNA" / "16S_sequence_sources.tsv")
+    instr = base / "04_TYGS" / "INSTRUCTIONS_TYGS.txt"
+    if instr.exists():
+        out["tygs_links"] = re.findall(r"https://tygs\.dsmz\.de/user_requests/new\?homotypic_id=[\d,]+", instr.read_text())
+    out["tygs_ok"] = (base / "04_TYGS" / "dDDH_TYGS_extrait.tsv").exists()
+    return out
+
+
+def upload_results(aid, base):
+    files = []
+    prefix = f"results/{aid}"
+    wanted = []
+    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM"):
+        wanted += [p for p in (base / sub).glob("*") if p.is_file() and not p.name.endswith(".log")]
+    wanted += [p for p in (base / "05_ANI_AAI").glob("*") if p.suffix in (".tsv", ".xlsx", ".png")]
+    wanted += [p for p in (base / "03_Articles").glob("*") if p.is_file()]
+    wanted += [p for p in (base / "02_Sequences_16S_rRNA").glob("*") if p.is_file()]
+    wanted += [base / "04_TYGS" / "INSTRUCTIONS_TYGS.txt", base / "00_Infos" / "journal.log"]
+    for p in wanted:
+        if p.exists() and p.stat().st_size < 45_000_000:
+            rel = p.relative_to(base).as_posix()
+            if storage_upload(f"{prefix}/{rel}", p.read_bytes(), CTYPES.get(p.suffix.lower(), "application/octet-stream")):
+                files.append({"path": f"{prefix}/{rel}", "name": p.name, "folder": rel.split("/")[0], "size": p.stat().st_size})
+    # PDF des articles (plafonnés)
+    tot = 0
+    for p in sorted((base / "03_Articles" / "PDF").glob("*.pdf")):
+        tot += p.stat().st_size
+        if tot > MAX_PDF_BYTES:
+            break
+        rel = p.relative_to(base).as_posix()
+        if storage_upload(f"{prefix}/{rel}", p.read_bytes(), "application/pdf"):
+            files.append({"path": f"{prefix}/{rel}", "name": p.name, "folder": "03_Articles/PDF", "size": p.stat().st_size})
+    # génomes à téléverser sur TYGS (ceux de l'utilisatrice et du groupe candidat)
+    for p in (base / "04_TYGS" / "a_soumettre").rglob("*.fasta"):
+        rel = p.relative_to(base).as_posix()
+        if p.stat().st_size < 45_000_000 and storage_upload(f"{prefix}/{rel}", p.read_bytes(), "text/plain"):
+            files.append({"path": f"{prefix}/{rel}", "name": p.name, "folder": "04_TYGS/a_soumettre", "size": p.stat().st_size})
+    # état complet (sans les génomes) pour reprendre après TYGS
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in base.rglob("*"):
+            rel = p.relative_to(base).as_posix()
+            if not p.is_file() or rel.startswith(("01_Genomes/", "03_Articles/PDF/", "04_TYGS/a_soumettre/",
+                                                     "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte")):
+                continue
+            z.write(p, rel)
+    storage_upload(f"{prefix}/state.zip", buf.getvalue(), "application/zip")
+    # archive de tout le dossier de résultats pour téléchargement
+    buf2 = io.BytesIO()
+    with zipfile.ZipFile(buf2, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in base.rglob("*"):
+            rel = p.relative_to(base).as_posix()
+            if p.is_file() and not rel.startswith(("01_Genomes/", "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte")):
+                z.write(p, f"{base.name}/{rel}")
+    if len(buf2.getvalue()) < 45_000_000:
+        if storage_upload(f"{prefix}/{base.name}_resultats.zip", buf2.getvalue(), "application/zip"):
+            files.append({"path": f"{prefix}/{base.name}_resultats.zip", "name": f"{base.name}_resultats.zip",
+                          "folder": "archive", "size": len(buf2.getvalue())})
+    return files
+
+
+def run_job(job):
+    aid = job["id"]
+    mode = (job.get("options") or {}).get("mode", "full")
+    print(f"Tâche {aid[:8]} — mode {mode}", flush=True)
+    work = WORK / aid
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "mes_genomes").mkdir(parents=True)
+    for g in job.get("user_genomes") or []:
+        nm = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(g["name"])).name) or "genome.fasta"
+        (work / "mes_genomes" / nm).write_bytes(storage_download(g["path"]))
+    cfgf = write_config(job, work)
+    slug = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job["lpsn_url"]).group(1)
+    base = work / slug.replace("-", " ").capitalize().replace(" ", "_")
+    steps = "all"
+    if mode == "tygs":
+        state = storage_download(f"results/{aid}/state.zip")
+        base.mkdir(parents=True, exist_ok=True)
+        zipfile.ZipFile(io.BytesIO(state)).extractall(base)
+        fetch_tygs(job, base)
+        steps = "tygs,figures,tables,article"
+    cmd = [sys.executable, str(PIPE), "--config", str(cfgf), "--steps", steps]
+    log_lines, done = [], list(job.get("steps_done") or []) if mode == "tygs" else []
+    state = {"step": None, "dirty": True}
+    proc = subprocess.Popen(cmd, cwd=str(work), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+    def pusher():
+        while proc.poll() is None:
+            time.sleep(20)
+            if state["dirty"]:
+                state["dirty"] = False
+                try:
+                    update(aid, log="\n".join(log_lines[-400:]), step=state["step"], steps_done=done,
+                           heartbeat_at=now())
+                except Exception:
+                    pass
+            else:
+                try:
+                    update(aid, heartbeat_at=now())
+                except Exception:
+                    pass
+
+    th = threading.Thread(target=pusher, daemon=True)
+    th.start()
+    for line in proc.stdout:
+        line = line.rstrip()
+        if "Warning" in line or "warnings.warn" in line:
+            continue
+        log_lines.append(line)
+        m = re.search(r"--- (?:Étape )?(\w+)", line)
+        if m:
+            if state["step"] and state["step"] not in done:
+                done.append(state["step"])
+            state["step"] = m.group(1)
+            if "déjà fait" in line and m.group(1) not in done:
+                done.append(m.group(1))
+        state["dirty"] = True
+    rc = proc.wait()
+    if state["step"] and rc == 0 and state["step"] not in done:
+        done.append(state["step"])
+    update(aid, log="\n".join(log_lines[-400:]), steps_done=done, step="upload")
+    if not base.exists():
+        update(aid, status="error", error="Le pipeline n'a produit aucun dossier de résultats (lien LPSN invalide ?)")
+        return
+    files = upload_results(aid, base)
+    summary = summarise(base)
+    if mode == "tygs":  # garder les fichiers de la 1re phase non régénérés (PDF, génomes pour TYGS…)
+        seen = {f["path"] for f in files}
+        files += [f for f in ((job.get("results") or {}).get("files") or []) if f["path"] not in seen]
+    summary["files"] = files
+    tygs_pending = not summary.get("tygs_ok")
+    status = "error" if rc != 0 else ("waiting_tygs" if tygs_pending else "done")
+    update(aid, status=status, results=summary, finished_at=now(), step=None,
+           error=None if rc == 0 else "Une étape a échoué : voir le journal ci-dessous.")
+    print(f"Tâche {aid[:8]} terminée : {status}", flush=True)
+
+
+def main():
+    deadline = time.time() + float(os.environ.get("MAX_SECONDS", 5.3 * 3600))
+    n = 0
+    while time.time() < deadline - 1800:
+        job = claim()
+        if not job:
+            break
+        n += 1
+        try:
+            run_job(job)
+        except Exception as e:
+            print(f"Tâche {job['id'][:8]} en échec ({type(e).__name__})", flush=True)
+            try:
+                update(job["id"], status="error", error=f"{type(e).__name__}: {e}"[:1000], finished_at=now())
+            except Exception:
+                pass
+    print(f"{n} tâche(s) traitée(s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
