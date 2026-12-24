@@ -83,7 +83,7 @@ EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 EASYCGTREE_GIT = "https://github.com/zdf1987/EasyCGTree4"
 
 STEPS = ["lpsn", "genomes", "rrna16s", "articles", "ani", "trees16s",
-         "coretree", "tygs", "figures", "tables", "article"]
+         "coretree", "chemotax", "tygs", "figures", "tables", "article"]
 
 DIRS = {
     "infos": "00_Infos",
@@ -95,6 +95,7 @@ DIRS = {
     "fig": "06_Figures",
     "tab": "07_Tableaux",
     "article": "08_Article_IJSEM",
+    "chemo": "09_Chemotaxonomy",
 }
 
 log = logging.getLogger("taxo")
@@ -1518,7 +1519,7 @@ def heat_cmap():
     return cm
 
 
-def split_heatmap(ani, aai, labels, out_png, focal=None, title_note=""):
+def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals=0):
     """Heatmap ANI (triangle supérieur) / AAI (triangle inférieur), diagonale = 100,
     ordre par classification hiérarchique (UPGMA, distance euclidienne) avec dendrogramme."""
     from scipy.cluster.hierarchy import linkage, dendrogram
@@ -1534,7 +1535,7 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note=""):
     else:
         Z = None
     cell = 0.62 if n <= 16 else (0.45 if n <= 30 else 0.30)
-    fs_val = 11 if n <= 16 else (8 if n <= 30 else 5.5)
+    fs_val = (11 if n <= 16 else (8 if n <= 30 else 5.5)) * {0: 1.0, 1: 0.78, 2: 0.64}.get(int(decimals), 0.64)
     fs_lab = 11 if n <= 16 else (8.5 if n <= 30 else 6)
     w_d, w_h = 1.1, cell * n
     lab_w = 0.075 * fs_lab * max(len("".join(t for t, _ in (labels.get(i) or [(str(i), "n")]))) for i in ids) + 0.4
@@ -1573,7 +1574,7 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note=""):
                 axh.text(b + .5, a + .5, "n.d.", ha="center", va="center", fontsize=fs_val * 0.75, color="#777777")
                 continue
             strong = v >= 94 or v <= 65
-            axh.text(b + .5, a + .5, f"{v:.0f}", ha="center", va="center", fontsize=fs_val,
+            axh.text(b + .5, a + .5, f"{v:.{int(decimals)}f}" if a != b else "100", ha="center", va="center", fontsize=fs_val,
                      color="white" if strong else "black", fontweight="bold" if strong else "normal")
     axh.set_xticks([])
     axh.set_yticks([])
@@ -1590,7 +1591,10 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note=""):
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal", ticks=[60, 70, 80, 90, 95, 100])
     cb.ax.axvline(95, color="black", ls="--", lw=1.2)
     cb.ax.tick_params(labelsize=9)
-    cb.set_label("ANI / AAI (%)", fontsize=10)
+    cb.set_label("ANI (upper triangle) / AAI (lower triangle) (%)", fontsize=10)
+    # légende des triangles au-dessus de la heatmap
+    axh.text(n, -0.25, "ANI (%) — upper triangle", ha="right", va="bottom", fontsize=fs_lab, fontweight="bold")
+    axh.text(0, n + 0.25, "AAI (%) — lower triangle", ha="left", va="top", fontsize=fs_lab, fontweight="bold")
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
     fig.savefig(out_png.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(out_png.with_suffix(".svg"), bbox_inches="tight")  # modifiable dans Inkscape (texte éditable)
@@ -1683,7 +1687,8 @@ def step_ani(ctx):
     hm_labels = {i: italic_label(g_.loc[i, "species"], strain_T(g_.loc[i, "strain"]), f"({accession_genome(g_.loc[i])})")
                  for i in ids}
     focal_hm = set(gt.loc[gt.get("focal", pd.Series([""] * len(gt), index=gt.index)) == "oui", "id"])
-    split_heatmap(ani_s, aai_s, hm_labels, ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=focal_hm)
+    split_heatmap(ani_s, aai_s, hm_labels, ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=focal_hm,
+                  decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0))
     shutil.copy(ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), ctx.p("ogri", "Heatmap_ANI_AAI.png"))
     pairs, clusters = find_candidate_clusters(ctx, ani_s, aai_s, gt)
     pp = pd.DataFrame(pairs)
@@ -1931,6 +1936,41 @@ def install_easycgtree(ctx):
     return d
 
 
+CORE_APPROACH = {"sm": "supermatrix (concatenation)", "st": "supertree (ASTRAL)", "cs": "majority-rule consensus"}
+CORE_APP = {"fasttree": "FastTree2", "iqtree": "IQ-TREE 2"}
+CORE_HMMS = ["bac120", "ubcg2", "ubcg1", "bac52", "rp1", "rp2", "essential", "uacg", "ar53", "ar122"]
+
+
+def core_settings(ctx):
+    """Choix de l'arbre du core génome (défauts EasyCGTree : bac120, supermatrice, FastTree, trimAl strict)."""
+    c = ctx.cfg
+    hmm = str(c.get("core_hmm", "bac120") or "bac120")
+    tree = str(c.get("core_tree", "sm") or "sm").lower()
+    app = str(c.get("core_tree_app", "fasttree") or "fasttree").lower()
+    trim = str(c.get("core_trim", "strict") or "strict").lower()
+    return {"hmm": hmm if hmm in CORE_HMMS else "bac120", "tree": tree if tree in CORE_APPROACH else "sm",
+            "tree_app": app if app in CORE_APP else "fasttree",
+            "trim": trim if trim in ("strict", "gappyout", "strictplus") else "strict"}
+
+
+def core_support_kind(cs):
+    if cs.get("tree") == "st":
+        return "sh"          # probabilités locales a posteriori ASTRAL (0–1)
+    if cs.get("tree") == "cs" or cs.get("tree_app") == "iqtree":
+        return "bootstrap"   # UFBoot / fréquence des arbres de gènes (%)
+    return "sh"              # FastTree : supports SH-like (0–1)
+
+
+def core_saved(ctx):
+    f = ctx.p("fig", "core_settings.json")
+    nb = ctx.p("fig", "core_genome_nb_genes.txt")
+    nb = nb.read_text().strip() if nb.exists() else ""
+    try:
+        return json.loads(f.read_text()) if f.exists() else {**core_settings(ctx), "n_genes": nb}
+    except Exception:
+        return {**core_settings(ctx), "n_genes": nb}
+
+
 def step_coretree(ctx):
     gt = ctx.analysis_set()
     if len(gt) < 5:
@@ -1949,14 +1989,23 @@ def step_coretree(ctx):
     inp.mkdir()
     for _, r in gt.iterrows():
         shutil.copy(genome_file(ctx, r['id']), inp / f"{r['id']}.fasta")
-    hmm = ctx.cfg.get("core_hmm", "bac120")
-    log.info(f"[Core] EasyCGTree ({hmm}, FastTree JTT+CAT) sur {len(gt)} génomes — peut être long")
+    cs = core_settings(ctx)
+    hmm, approach, app, trim = cs["hmm"], cs["tree"], cs["tree_app"], cs["trim"]
+    log.info(f"[Core] EasyCGTree ({hmm}, {CORE_APPROACH[approach]}, {CORE_APP[app]}, trimAl {trim}) sur {len(gt)} génomes — peut être long")
     lg = ctx.p("fig", "coretree_easycgtree.log")
-    run(["perl", "EasyCGTree.pl", "-input", tag, "-hmm", hmm, "-tree", "sm", "-tree_app", "fasttree",
+    if app == "iqtree":  # options IQ-TREE d'EasyCGTree (ModelFinder + UFBoot + SH-aLRT)
+        bs_ = int(ctx.cfg.get("bootstrap", 1000))
+        opt = d / "bin" / "tree_app-options.txt"
+        if opt.exists():
+            opt.write_text(re.sub(r"IQ-TREE Command-line=.*", f"IQ-TREE Command-line=iqtree2 --alrt {bs_} -B {bs_} -T {ctx.threads}", opt.read_text()))
+    run(["perl", "EasyCGTree.pl", "-input", tag, "-hmm", hmm, "-tree", approach, "-tree_app", app, "-trim", trim,
          "-thread", str(ctx.threads)], cwd=d, log_file=lg)
-    trees = sorted(d.glob(f"{tag}.{hmm}.*supermatrix.fasttree.tree"))
+    kind = {"sm": "supermatrix", "st": "supertree", "cs": "consensus"}[approach]
+    trees = sorted(d.glob(f"{tag}.{hmm}.*{kind}.{app}.tree"))
     if not trees:
         raise RuntimeError(f"Arbre EasyCGTree introuvable (voir {lg})")
+    cs["n_genes"] = (re.search(rf"\.(\d+)\.{kind}", trees[-1].name) or [None, ""])[1]
+    ctx.p("fig", "core_settings.json").write_text(json.dumps(cs))
     nwk = ctx.p("fig", "Fig4_core_genome_bac120.nwk")
     t = Phylo.read(trees[-1], "newick")
     ids = set(gt["id"])
@@ -1967,12 +2016,11 @@ def step_coretree(ctx):
             base = hit[0] if hit else base
         c.name = base
     Phylo.write(t, nwk, "newick")
-    nconc = re.search(r"\.(\d+)\.supermatrix", trees[-1].name)
-    (ctx.p("fig", "core_genome_nb_genes.txt")).write_text(nconc.group(1) if nconc else "")
+    (ctx.p("fig", "core_genome_nb_genes.txt")).write_text(cs["n_genes"] or "")
     og = list(gt.loc[gt.role == "outgroup", "id"])
     focal = list(gt.loc[gt["focal"] == "oui", "id"]) if "focal" in gt else []
     draw_tree(nwk, tree_labels(gt, genome_acc=True), ctx.p("fig", "Fig4_core_genome_bac120.png"), outgroup=og[0] if og else None,
-              support_kind="sh", min_support=50, highlight=focal)
+              support_kind=core_support_kind(cs), min_support=50, highlight=focal)
     export_itol(nwk, gt, ctx.p("fig", "Fig4_core_genome_bac120_pour_iTOL.nwk"), genome_acc=True)
     # conserver la supermatrice
     for f in (d / f"{tag}_TEM").glob("*concatenation.fas"):
@@ -2291,6 +2339,9 @@ METHOD_REFS = {
     "matplotlib": ("Hunter JD. Matplotlib: a 2D graphics environment. Comput Sci Eng 2007;9:90–95.", "10.1109/MCSE.2007.55"),
     "easycgtree": ("Zhang D-F, He W, Shao Z, Ahmed I, Zhang Y, et al. EasyCGTree: a pipeline for prokaryotic phylogenomic analysis based on core gene sets. BMC Bioinformatics 2023;24:390.", "10.1186/s12859-023-05527-2"),
     "gtdb_bac120": ("Parks DH, Chuvochina M, Waite DW, Rinke C, Skarshewski A, et al. A standardized bacterial taxonomy based on genome phylogeny substantially revises the tree of life. Nat Biotechnol 2018;36:996–1004.", "10.1038/nbt.4229"),
+    "astral_w": ("Zhang C, Mirarab S. Weighting by gene tree uncertainty improves accuracy of quartet-based species trees. Mol Biol Evol 2022;39:msac215.", "10.1093/molbev/msac215"),
+    "phylip": ("Felsenstein J. PHYLIP (Phylogeny Inference Package) version 3.6. Distributed by the author. Seattle: Department of Genome Sciences, University of Washington; 2005.", "https://phylipweb.github.io/phylip/"),
+    "ubcg": ("Na S-I, Kim YO, Yoon S-H, Ha S-M, Baek I, et al. UBCG: up-to-date bacterial core gene set and pipeline for phylogenomic tree reconstruction. J Microbiol 2018;56:280–285.", "10.1007/s12275-018-8014-6"),
     "prodigal": ("Hyatt D, Chen G-L, LoCascio PF, Land ML, Larimer FW, et al. Prodigal: prokaryotic gene recognition and translation initiation site identification. BMC Bioinformatics 2010;11:119.", "10.1186/1471-2105-11-119"),
     "hmmer": ("Eddy SR. Accelerated profile HMM searches. PLoS Comput Biol 2011;7:e1002195.", "10.1371/journal.pcbi.1002195"),
     "trimal": ("Capella-Gutiérrez S, Silla-Martínez JM, Gabaldón T. trimAl: a tool for automated alignment trimming in large-scale phylogenetic analyses. Bioinformatics 2009;25:1972–1973.", "10.1093/bioinformatics/btp348"),
@@ -2927,7 +2978,22 @@ def step_date(ctx, step):
     return dt.datetime.fromtimestamp(f.stat().st_mtime).strftime("%d %B %Y") if f.exists() else dt.date.today().strftime("%d %B %Y")
 
 
-def methods_references(ctx, v):
+_CIT = re.compile(r"\[(\d+(?:\s*[–-]\s*\d+)?(?:\s*,\s*\d+(?:\s*[–-]\s*\d+)?)*)\]")
+
+
+def renumber_citations(text, old_rb, new_rb):
+    """« [3, 5–7] » (numérotation du manuscrit) -> numérotation propre au document de méthodologie."""
+    def rep(m):
+        keys = []
+        for part in m.group(1).split(","):
+            ab = re.split(r"\s*[–-]\s*", part.strip())
+            lo, hi = int(ab[0]), int(ab[-1])
+            keys += [old_rb.order[k - 1] for k in range(lo, hi + 1) if 0 < k <= len(old_rb.order)]
+        return new_rb.cite(*keys) or m.group(0)
+    return _CIT.sub(rep, text)
+
+
+def methods_references(ctx, v, methods=None):
     """Fichier des références de chaque manipulation (outil, version, paramètres, référence, date)."""
     th = ctx.th
     bs = int(ctx.cfg.get("bootstrap", 1000))
@@ -2951,15 +3017,33 @@ def methods_references(ctx, v):
         ("16S ML tree", "IQ-TREE + ModelFinder", v.get("IQ-TREE", "?"), f"-m MFP; UFBoot2 {bs} replicates; SH-aLRT {bs} replicates", "iqtree2", "trees16s"),
         ("16S NJ tree", "RapidNJ", v.get("RapidNJ", "?"), f"Kimura 2-parameter distances; {bs} bootstrap replicates", "rapidnj", "trees16s"),
         ("16S MP tree", "MPBoot", v.get("MPBoot", "?"), f"-bb {bs} (bootstrap approximation)", "mpboot", "trees16s"),
-        ("Core-genome phylogeny", "EasyCGTree", v.get("EasyCGTree", "?"), f"marker set {ctx.cfg.get('core_hmm', 'bac120')}; supermatrix; FastTree2 JTT+CAT", "easycgtree", "coretree"),
-        ("Core-gene detection", "HMMER (hmmsearch)", v.get("HMMER", "?"), "bac120 profile HMMs (GTDB)", "hmmer", "coretree"),
-        ("Alignment trimming", "trimAl", v.get("trimAl", "?"), "default (EasyCGTree)", "trimal", "coretree"),
-        ("Core-genome ML tree", "FastTree", v.get("FastTree", "?"), "JTT+CAT; SH-like local supports", "fasttree2", "coretree"),
+        ("Core-genome phylogeny", "EasyCGTree", v.get("EasyCGTree", "?"),
+         (lambda c: f"marker set {c['hmm']}; {CORE_APPROACH[c['tree']]}; {CORE_APP[c['tree_app']]}; trimAl {c['trim']}; "
+                    f"{c.get('n_genes') or '?'} core genes")(core_saved(ctx)), "easycgtree", "coretree"),
+        ("Core-gene detection", "HMMER (hmmsearch)", v.get("HMMER", "?"), f"{core_saved(ctx)['hmm']} profile HMMs; e-value 1e-10; gene and genome cut-offs 0.8", "hmmer", "coretree"),
+        ("Alignment trimming", "trimAl", v.get("trimAl", "?"), f"{core_saved(ctx)['trim']} mode", "trimal", "coretree"),
+        ((lambda c: ("Core-genome ML tree", "FastTree", v.get("FastTree", "?"), "JTT+CAT; SH-like local supports", "fasttree2", "coretree")
+          if c["tree_app"] == "fasttree" else
+          ("Core-genome ML tree", "IQ-TREE 2 (EasyCGTree)", "bundled", f"ModelFinder; UFBoot2 {bs}; SH-aLRT {bs}", "iqtree2", "coretree"))(core_saved(ctx))),
+        *([("Core-genome species tree", "ASTRAL (weighted)", "bundled with EasyCGTree", "gene trees summarised; local posterior probabilities", "astral_w", "coretree")]
+          if core_saved(ctx)["tree"] == "st" else
+          [("Core-genome consensus tree", "Consense (PHYLIP)", "bundled with EasyCGTree", "majority-rule consensus of gene trees", "phylip", "coretree")]
+          if core_saved(ctx)["tree"] == "cs" else []),
         ("dDDH and GBDP tree", "TYGS (GGDC)", "online", "formula d4 (reported) / d5 (tree); 100 pseudo-bootstrap replicates; FastME 2.1.6.1", "tygs2019", "tygs"),
         ("Species thresholds", "—", "—", f"ANI {th.get('ani_species', 95)}%; AAI {th.get('aai_species', 95)}%; dDDH {th.get('dddh_species', 70)}% (subspecies {th.get('dddh_subspecies', 79)}%); 16S {th.get('rrna16s_species', 98.65)}%", "riesco2024", "tables"),
         ("Figures (trees, heatmap)", "Matplotlib (SVG/PDF/PNG)", v.get("Matplotlib", "?"), "editable SVG text (Inkscape)", "matplotlib", "ani"),
         ("Tables and manuscript", "python-docx", v.get("python-docx", "?"), "IJSEM model layout", "", "article"),
     ]
+    if ctx.p("chemo", "chemotaxonomy_results.json").exists():
+        rows += [
+            ("Chemotaxonomy: genome annotation", "BV-BRC (RASTtk annotations; Comprehensive Genome Analysis for the query strain)", "online",
+             "public BV-BRC annotations of the reference type strains", "bvbrc", "chemotax"),
+            ("Chemotaxonomy: pathways", "KEGG maps 00061, 01040, 00071, 00062, 00592, 00564, 00565, 00550, 00130", "online",
+             "EC-number counts per pathway (strain × gene matrix)", "kegg", "chemotax"),
+            ("Chemotaxonomy: PCA, distances, Ward", "NumPy / SciPy", f"{v.get('SciPy', '?')}",
+             f"z-scores on reference strains; K = components ≥{100 * float(ctx.cfg.get('chemotax_variance', 0.8)):.0f}% variance; Ward linkage", "pca", "chemotax"),
+            ("Chemotaxonomy: PCoA", "SciPy", f"{v.get('SciPy', '?')}", "Bray–Curtis dissimilarities; negative eigenvalues discarded", "braycurtis", "chemotax"),
+        ]
     out = []
     for step, soft, ver, par, rk, sk in rows:
         out.append({"Step": step, "Software / database": soft, "Version": ver, "Key parameters": par,
@@ -2980,19 +3064,36 @@ def methods_references(ctx, v):
     doc.core_properties.author = ""
     styles = {x.name for x in doc.styles}
     st = lambda n: n if n in styles else "Normal"
-    rb = RefBook(None)
+    old_rb = methods[1] if methods else None
+    rb = RefBook(old_rb.bib if old_rb is not None else None)
+    if old_rb is not None:
+        rb.extra.update(old_rb.extra)
     doc.add_paragraph(f"Methodology and references — {ctx.name}", style=st("Article title"))
     p_ = doc.add_paragraph(style=st("Normal"))
     add_rich(p_, f"Analyses generated with the TAXOGENOMICS pipeline v{VERSION} on {dt.date.today().strftime('%d %B %Y')} "
-                 f"from {ctx.url}. Each step lists the software or database, its version, the key parameters, the date of "
-                 f"analysis and the reference (numbered list at the end).")
+                 f"from {ctx.url}. Part 1 is the Materials and methods text of the manuscript, ready to cite, with the "
+                 f"software versions and numbered references; Part 2 details every step (software, version, parameters, "
+                 f"date); the reference list at the end covers both parts.")
+    if methods and methods[0]:
+        from docx.enum.text import WD_COLOR_INDEX
+        doc.add_paragraph("Part 1 — Materials and methods (text to cite in the article)", style=st("Heading 1"))
+        for sty, runs in methods[0]:
+            q = doc.add_paragraph(style=st(sty))
+            for txt, it, bd, sup, hl in runs:
+                r_ = q.add_run(renumber_citations(txt, old_rb, rb))
+                r_.italic, r_.bold, r_.font.superscript = it or None, bd or None, sup or None
+                if hl:
+                    r_.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        doc.add_paragraph("Part 2 — Detailed list of analyses, software versions and parameters", style=st("Heading 1"))
     sections = [
         ("Data retrieval", ["Taxon list and nomenclature", "Type-strain genome retrieval", "16S rRNA gene retrieval", "Literature search"]),
         ("16S rRNA gene analyses", ["16S rRNA gene of the strains of this study", "16S rRNA gene extraction from genomes", "16S rRNA gene pairwise similarity", "16S alignment",
                                     "16S ML tree", "16S NJ tree", "16S MP tree"]),
         ("Overall genome relatedness indices", ["ANI", "AAI (estimation)", "AAI (exact, values > 90%)",
                                                 "Gene prediction for AAI/core genome", "ANI/AAI heatmap", "dDDH and GBDP tree", "Species thresholds"]),
-        ("Core-genome phylogeny", ["Core-genome phylogeny", "Core-gene detection", "Alignment trimming", "Core-genome ML tree"]),
+        ("Core-genome phylogeny", ["Core-genome phylogeny", "Core-gene detection", "Alignment trimming", "Core-genome ML tree",
+                                   "Core-genome species tree", "Core-genome consensus tree"]),
+        ("In silico chemotaxonomy", ["Chemotaxonomy: genome annotation", "Chemotaxonomy: pathways", "Chemotaxonomy: PCA, distances, Ward", "Chemotaxonomy: PCoA"]),
         ("Figures, tables and manuscript", ["Figures (trees, heatmap)", "Tables and manuscript"]),
     ]
     byname = {r["Step"]: r for r in out}
@@ -3027,8 +3128,8 @@ def methods_references(ctx, v):
                font_size=8, widths=[3.6, 3.4, 2.0, 5.5, 2.5])
     doc.add_paragraph("References", style=st("Bibliography"))
     for k_, key in enumerate(rb.order, 1):
-        doi = METHOD_REFS[key][1]
-        link = ("https://doi.org/" + doi) if doi and not doi.startswith("http") else doi
+        doi = METHOD_REFS[key][1] if key in METHOD_REFS else (rb.bib.loc[key, "doi"] if rb.bib is not None and key in rb.bib.index else "")
+        link = ("https://doi.org/" + doi) if doi and not str(doi).startswith("http") else doi
         doc.add_paragraph(f"{k_}.\t{rb.text(key)}" + (f" {link}" if link else ""), style=st("Bibliography"))
     doc.save(ctx.p("article", "Methodology_and_references.docx"))
     ctx.p("article", "Methods_references.docx").unlink(missing_ok=True)
@@ -3145,6 +3246,59 @@ def sister_clade(tree_file, leaf, og=None):
 def scale_of(ctx, fig):
     f = ctx.p("fig", fig + ".scale.txt")
     return f.read_text().strip() if f.exists() else "0.01"
+
+
+def core_marker_txt(hmm, rb):
+    if hmm == "bac120":
+        return f"the bac120 set of 120 conserved bacterial single-copy marker genes {rb.cite('gtdb_bac120')}"
+    if hmm.startswith("ubcg"):
+        return f"the UBCG set of up-to-date bacterial core genes ({hmm}) {rb.cite('ubcg')}"
+    return f"the {hmm} profile HMM set provided with EasyCGTree"
+
+
+def core_methods_text(ctx, D, rb, v, fl, og_md):
+    cs = core_saved(ctx)
+    hmm, approach, app, trim = cs["hmm"], cs["tree"], cs["tree_app"], cs["trim"]
+    n = cs.get("n_genes") or "[n]"
+    bs = int(ctx.cfg.get("bootstrap", 1000))
+    aim = f"novelty of strain {fl}" if fl else "phylogenomic relationships"
+    t = (f"To further confirm the {aim}, a core-genome phylogenomic tree was reconstructed with EasyCGTree "
+         f"v{v.get('EasyCGTree', '?')} {rb.cite('easycgtree')} from {len(D['gt'])} genomes, including {og_md} as an outgroup. "
+         f"Open reading frames were predicted with Prodigal {rb.cite('prodigal')}, and {core_marker_txt(hmm, rb)} was identified "
+         f"with HMMER {rb.cite('hmmer')} (e-value 1e-10; genes present in ≥80% of the genomes and genomes containing ≥80% of "
+         f"the genes were retained). Each orthologous protein set was aligned with MUSCLE {rb.cite('muscle5')} and trimmed with "
+         f"trimAl {rb.cite('trimal')} (‘{trim}’ mode). ")
+    app_txt = (f"FastTree2 under the JTT (Jones–Taylor–Thornton) + CAT model {rb.cite('fasttree2')}" if app == "fasttree" else
+               f"IQ-TREE 2 {rb.cite('iqtree2')} with the best-fit model selected by ModelFinder {rb.cite('modelfinder')}, {bs} "
+               f"ultrafast bootstrap {rb.cite('ufboot2')} and {bs} SH-aLRT replicates {rb.cite('shalrt')}")
+    if approach == "sm":
+        t += f"The concatenated alignment of {n} core genes (supermatrix) was used to construct a maximum-likelihood tree with {app_txt}."
+    elif approach == "st":
+        t += (f"A maximum-likelihood gene tree was inferred for each of the {n} core genes with {app_txt}, and the gene trees "
+              f"were summarised into a species tree (supertree) with weighted ASTRAL {rb.cite('astral_w')}.")
+    else:
+        t += (f"A maximum-likelihood gene tree was inferred for each of the {n} core genes with {app_txt}, and a majority-rule "
+              f"consensus tree was computed with Consense (PHYLIP) {rb.cite('phylip')}.")
+    t += f" Trees were drawn with Matplotlib and can also be visualized with the Interactive Tree of Life (iTOL) {rb.cite('itol')}."
+    return t
+
+
+def core_caption(ctx, D, rb, who, G, og_md):
+    cs = core_saved(ctx)
+    n = cs.get("n_genes") or "[n]"
+    app = f"FastTree2 (JTT+CAT) {rb.cite('fasttree2')}" if cs["tree_app"] == "fasttree" else f"IQ-TREE 2 {rb.cite('iqtree2')}"
+    head = {"sm": f"Maximum-likelihood core-genes phylogenomic tree. The phylogeny is built from the concatenated alignment of {n} core proteins",
+            "st": f"Core-genes species tree (supertree) summarising {n} maximum-likelihood gene trees",
+            "cs": f"Majority-rule consensus of {n} maximum-likelihood core-gene trees"}[cs["tree"]]
+    sup = ("Numbers at the nodes are ASTRAL local posterior probabilities." if cs["tree"] == "st" else
+           "Numbers at the nodes are the percentages of gene trees supporting each node." if cs["tree"] == "cs" else
+           "Numbers at the nodes are ultrafast bootstrap support values (%)." if cs["tree_app"] == "iqtree" else
+           "Numbers at the nodes are SH-like local support values.")
+    tail = (f" Bar, {scale_of(ctx, 'Fig4_core_genome_bac120')} substitutions per amino acid position." if cs["tree"] == "sm" else "")
+    return (f"{head} ({cs['hmm']} marker set) inferred with EasyCGTree {rb.cite('easycgtree')} and {app}"
+            + (" and ASTRAL " + rb.cite('astral_w') if cs['tree'] == 'st' else "") + f". This illustrates the evolutionary "
+            f"relationship between {who} and all type species of the genus {G}. {sup} {og_md} was used as an outgroup. "
+            f"GenBank assembly accession numbers are given in parentheses.{tail}")
 
 
 def step_article(ctx):
@@ -3472,14 +3626,14 @@ def step_article(ctx):
       f"{rb.cite('farris1972')} and visualized with PhyD3 {rb.cite('phyd3')}. Branch supports were inferred from 100 "
       f"pseudo-bootstrap replicates.")
     H2("Core genes-based phylogeny")
-    P(f"To further confirm the {'novelty of strain ' + fl if mode == 'novel' else 'phylogenomic relationships'}, a core-genome "
-      f"phylogenomic tree was reconstructed with EasyCGTree v{v.get('EasyCGTree', '?')} {rb.cite('easycgtree')} from "
-      f"{len(D['gt'])} genomes, including {og_md} as an outgroup. Open reading frames were predicted with Prodigal "
-      f"{rb.cite('prodigal')}, the bac120 set of conserved single-copy marker genes {rb.cite('gtdb_bac120')} was identified with "
-      f"HMMER {rb.cite('hmmer')}, each orthologous protein set was aligned with MUSCLE and trimmed with trimAl {rb.cite('trimal')}, "
-      f"and the concatenated alignment of {ncore} core genes was used to construct a maximum-likelihood tree with FastTree2 "
-      f"under the JTT (Jones–Taylor–Thornton) + CAT model {rb.cite('fasttree2')}. Trees were drawn with Matplotlib and can also "
-      f"be visualized with the Interactive Tree of Life (iTOL) {rb.cite('itol')}.", style="Normal")
+    P(core_methods_text(ctx, D, rb, v, fl if mode == "novel" else "", og_md), style="Normal")
+    CH = chemo_load(ctx)
+    CHT = chemo_texts(ctx, CH[0], CH[1], CH[2], rb) if CH else None
+    if CHT:
+        H2("In silico chemotaxonomic analysis")
+        figdot = "Fig. S4" if mode == "novel" else "Fig. S3"
+        for t_ in CHT["methods"]:
+            P(t_.replace("Fig. X", "Fig. 5").replace("Fig. S1", figdot), style="Paragraph")
 
     # =========================================================== RESULTS AND DISCUSSION
     H1("Results and discussion")
@@ -3617,6 +3771,10 @@ def step_article(ctx):
               + f" with {short(ref)}, indicating that it belongs to this species (Table 4).")
         if not D["member"]:
             P(f"No pair of type strains exceeded the species delineation thresholds. {tbc('discussion')}")
+    if CHT:
+        sub("In silico chemotaxonomic analysis")
+        for t_ in CHT["results"]:
+            P(t_.replace("Fig. X", "Fig. 5").replace("Fig. S1", figdot), style="Paragraph")
     H2("Conclusion")
     if mode == "novel":
         P(f"In conclusion, the polyphasic taxonomic analysis presented above supports the classification of strain {fl} as the "
@@ -3689,13 +3847,10 @@ def step_article(ctx):
                    f"{rel} Numbers at the nodes are SH-aLRT/ultrafast bootstrap support values (%) from {bs} replicates "
                    f"(only values ≥{ctx.cfg.get('show_support_min', 70)}% are shown). {og_md} was used as an outgroup. GenBank "
                    f"accession numbers are given in parentheses. Bar, {scale_of(ctx, 'Fig3_16S_ML')} substitutions per nucleotide position."),
-        ("Fig. 4", f"Maximum-likelihood core-genes phylogenomic tree. The phylogeny is built from the concatenated alignment of "
-                   f"{ncore} core proteins (bac120 marker set) inferred with EasyCGTree {rb.cite('easycgtree')} and FastTree2 "
-                   f"(JTT+CAT) {rb.cite('fasttree2')}. This illustrates the evolutionary relationship between {who} and all type "
-                   f"species of the genus {G}. Numbers at the nodes are SH-like local support values. {og_md} was used as an "
-                   f"outgroup. GenBank assembly accession numbers are given in parentheses. Bar, {scale_of(ctx, 'Fig4_core_genome_bac120')} "
-                   f"substitutions per amino acid position."),
+        ("Fig. 4", core_caption(ctx, D, rb, who, G, og_md)),
     ]
+    if CHT:
+        caps.append(("Fig. 5", CHT["legends"][0]))
     for lab, txt in caps:
         p = doc.add_paragraph(style=S("Normal"))
         add_rich(p, lab + " ", bold_all=True)
@@ -3711,6 +3866,8 @@ def step_article(ctx):
                     f"values, expressed as percentages of {bs} resamplings (only values ≥{ctx.cfg.get('show_support_min', 70)}% are "
                     f"shown). {og_md} was used as an outgroup. Bar, {scale_of(ctx, 'FigS2_16S_MP')} substitutions per site."),
     ]
+    if CHT:
+        scaps.append(("Fig. S4" if mode == "novel" else "Fig. S3", CHT["legends"][1]))
     if mode == "novel":
         scaps.append(("Fig. S3", f"Two-dimensional thin-layer chromatogram of the polar lipids of strain {fl} {tbc('staining reagents')}."))
     for lab, txt in scaps:
@@ -3740,6 +3897,17 @@ def step_article(ctx):
     P("Ethical statement", style="Normal", bold=True)
     P("This study does not describe any experimental work related to human or animals.", style="Footnotes")
 
+    # paragraphes « Materials and methods » (repris, avec leurs références, dans le document de méthodologie)
+    mpar, inside = [], False
+    for par_ in doc.paragraphs:
+        if par_.style.name == S("Heading 1") and par_.text.strip().startswith("Materials and methods"):
+            inside = True
+            continue
+        if inside and par_.style.name == S("Heading 1"):
+            break
+        if inside and par_.text.strip():
+            mpar.append((par_.style.name, [(r_.text, bool(r_.italic), bool(r_.bold), bool(r_.font.superscript),
+                                            r_.font.highlight_color is not None) for r_ in par_.runs]))
     # =========================================================== RÉFÉRENCES
     doc.add_paragraph("References", style=S("Bibliography"))
     for line in rb.listing():
@@ -3753,7 +3921,7 @@ def step_article(ctx):
             log.warning(f"[Article] Ancien fichier {old_.name} ouvert ailleurs : non supprimé")
     pd.DataFrame({"No.": range(1, len(rb.order) + 1), "Key": rb.order,
                   "Reference": [rb.text(k) for k in rb.order]}).to_csv(ctx.p("article", "Manuscript_references.tsv"), sep="\t", index=False)
-    methods_references(ctx, v)
+    methods_references(ctx, v, methods=(mpar, rb))
     (ctx.p("article", "README.txt")).write_text(
         "Manuscript generated automatically following the IJSEM model (MS_H202).\n"
         f"Mode: {mode} ({'novel species description' if mode == 'novel' else 'reclassification' if mode == 'reclass' else 'genome-based analysis'}).\n"
@@ -3880,6 +4048,591 @@ def alignment_pdf_for(ctx):
     log.info(f"[16S] Alignement lisible -> 02_Sequences_16S_rRNA/{out.name}")
 
 
+# =====================================================================
+#  ÉTAPE : chimiotaxonomie in silico (profils EC des voies KEGG, méthode de la collègue)
+# =====================================================================
+
+CHEMO_PATHWAYS = {"00061": "Fatty acid biosynthesis", "01040": "Biosynthesis of unsaturated fatty acids",
+                  "00071": "Fatty acid metabolism", "00062": "Fatty acid elongation",
+                  "00592": "alpha-Linolenic acid metabolism", "00564": "Glycerophospholipid metabolism",
+                  "00565": "Ether lipid metabolism", "00550": "Peptidoglycan biosynthesis",
+                  "00130": "Ubiquinone and other terpenoid-quinone biosynthesis"}
+CHEMO_CLASS = {"00061": "cellular fatty acids", "01040": "cellular fatty acids", "00071": "cellular fatty acids",
+               "00062": "cellular fatty acids", "00592": "cellular fatty acids", "00564": "polar lipids",
+               "00565": "polar lipids", "00550": "peptidoglycan", "00130": "respiratory quinones"}
+CHEMO_EC_FALLBACK = {
+    '00061': ['1.1.1.100', '1.14.19.2', '1.3.1.-', '1.3.1.9', '2.3.1.-', '2.3.1.179', '2.3.1.180', '2.3.1.39', '2.3.1.41', '2.3.1.86', '3.1.2.-', '4.2.1.59', '4.2.1.-', '6.3.4.14', '6.4.1.2'],
+    '01040': ['3.1.2.-', '3.1.1.2', '3.1.2.2'],
+    '00071': ['1.1.1.1', '1.1.1.35', '1.2.1.3', '1.14.14.1', '1.14.15.3', '1.3.3.6', '1.3.8.1', '1.3.8.6', '1.3.8.8', '1.3.99.-', '2.3.1.16', '2.3.1.21', '2.3.1.9', '4.2.1.17', '5.1.2.3', '6.2.1.3'],
+    '00062': ['1.1.1.35', '2.3.1.16', '3.1.2.2', '4.2.1.17'],
+    '00592': ['1.-.-.-', '1.3.3.6', '2.3.1.16', '3.1.2.-', '4.1.2.-', '4.2.1.17', '5.3.3.-'],
+    '00564': ['1.1.1.94', '1.1.5.3', '2.1.1.17', '2.3.1.-', '2.3.1.51', '2.7.7.39', '2.7.7.41', '2.7.8.-', '2.7.8.5', '2.7.8.8', '3.1.1.-', '3.1.1.5', '3.1.4.3', '3.1.4.46', '4.1.1.65', '4.3.1.7'],
+    '00550': ['2.3.2.16', '2.4.1.-', '2.4.1.129', '2.4.1.227', '2.5.1.7', '2.7.8.13', '3.4.-.-', '3.4.16.4', '3.6.1.27', '6.3.2.10', '6.3.2.13', '6.3.2.4', '6.3.2.7', '6.3.2.8', '6.3.2.9'],
+    '00565': ['2.3.1.-', '2.5.1.26', '3.1.3.-', '3.1.4.-', '3.1.4.3', '3.1.4.4'],
+    '00130': ['1.13.11.27', '1.14.-.-', '1.14.13.-', '1.6.5.2', '2.1.1.-', '2.6.5.2', '2.1.1.163', '2.1.1.64', '2.2.1.9', '2.5.1.-', '2.5.1.39', '2.5.1.74', '3.1.2.28', '3.2.1.-', '3.2.2.26', '4.1.1.-', '4.1.3.36', '4.1.99.-', '4.2.1.113', '4.2.99.20', '5.4.4.2', '6.2.1.12', '6.2.1.26'],
+}
+CHEMO_MARKERS = [  # enzymes diagnostiques (Table S1 de la collègue)
+    ("Menaquinone, classical pathway", "menD", "SEPHCHC synthase", "2.2.1.9", "Menaquinones via o-succinylbenzoate"),
+    ("Menaquinone, classical pathway", "menH", "SHCHC synthase", "4.2.99.20", ""),
+    ("Menaquinone, classical pathway", "menC", "o-Succinylbenzoate synthase", "4.2.1.113", ""),
+    ("Menaquinone, classical pathway", "menE", "o-Succinylbenzoate-CoA ligase", "6.2.1.26", ""),
+    ("Menaquinone, classical pathway", "menB", "Naphthoate synthase", "4.1.3.36", ""),
+    ("Menaquinone, classical pathway", "menA", "DHNA polyprenyltransferase", "2.5.1.74", ""),
+    ("Polar lipids", "pssA", "Phosphatidylserine synthase", "2.7.8.8", "Phosphatidylethanolamine"),
+    ("Polar lipids", "psd", "Phosphatidylserine decarboxylase", "4.1.1.65", ""),
+    ("Polar lipids", "pldB", "Lysophospholipase", "3.1.1.5", ""),
+    ("Polar lipids", "tagD", "Glycerol-3-phosphate cytidylyltransferase", "2.7.7.39", ""),
+    ("Fatty acids", "fabH", "3-Oxoacyl-ACP synthase III", "2.3.1.180", "Branched-chain fatty acid initiation"),
+    ("Fatty acids", "fabZ", "3-Hydroxyacyl-ACP dehydratase", "4.2.1.59", ""),
+    ("Fatty acids", "fadE", "Long-chain acyl-CoA dehydrogenase", "1.3.8.8", ""),
+    ("Fatty acids", "gcdH", "Glutaryl-CoA dehydrogenase", "1.3.8.6", ""),
+    ("Fatty acids", "tesA", "Acyl-CoA thioesterase (palmitoyl-CoA hydrolase)", "3.1.2.2", ""),
+    ("Fatty acids", "4CL", "4-Coumarate-CoA ligase", "6.2.1.12", ""),
+]
+BVBRC_API = "https://www.bv-brc.org/api"
+CHEMO_REFS = {
+    "bvbrc": ("Olson RD, Assaf R, Brettin T, Conrad N, Cucinell C, et al. Introducing the Bacterial and Viral Bioinformatics Resource Center (BV-BRC): a resource combining PATRIC, IRD and ViPR. Nucleic Acids Res 2023;51:D678–D689.", "10.1093/nar/gkac1003"),
+    "kegg": ("Kanehisa M, Furumichi M, Sato Y, Kawashima M, Ishiguro-Watanabe M. KEGG for taxonomy-based analysis of pathways and genomes. Nucleic Acids Res 2023;51:D587–D592.", "10.1093/nar/gkac963"),
+    "numpy": ("Harris CR, Millman KJ, van der Walt SJ, Gommers R, Virtanen P, et al. Array programming with NumPy. Nature 2020;585:357–362.", "10.1038/s41586-020-2649-2"),
+    "pca": ("Jolliffe IT, Cadima J. Principal component analysis: a review and recent developments. Phil Trans R Soc A 2016;374:20150202.", "10.1098/rsta.2015.0202"),
+    "ward1963": ("Ward JH. Hierarchical grouping to optimize an objective function. J Am Stat Assoc 1963;58:236–244.", "10.1080/01621459.1963.10500845"),
+    "murtagh2014": ("Murtagh F, Legendre P. Ward's hierarchical agglomerative clustering method: which algorithms implement Ward's criterion? J Classif 2014;31:274–295.", "10.1007/s00357-014-9161-z"),
+    "braycurtis": ("Bray JR, Curtis JT. An ordination of the upland forest communities of southern Wisconsin. Ecol Monogr 1957;27:325–349.", "10.2307/1942268"),
+    "gower1966": ("Gower JC. Some distance properties of latent root and vector methods used in multivariate analysis. Biometrika 1966;53:325–338.", "10.1093/biomet/53.3-4.325"),
+}
+METHOD_REFS.update(CHEMO_REFS)
+
+
+def bvbrc_get(ctx, query, tries=3):
+    for k in range(tries):
+        try:
+            r = ctx.sess.get(f"{BVBRC_API}/{query}", headers={"Accept": "application/json"}, timeout=120)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        time.sleep(2 + 3 * k)
+    return None
+
+
+def kegg_ec_maps(ctx):
+    """EC de chaque carte KEGG (REST KEGG ; à défaut, liste intégrée)."""
+    f = ctx.p("infos", "kegg_ec_maps.json")
+    if f.exists():
+        return json.loads(f.read_text())
+    out = {p: set(v) for p, v in CHEMO_EC_FALLBACK.items()}
+    for p in CHEMO_PATHWAYS:
+        try:
+            r = ctx.sess.get(f"https://rest.kegg.jp/link/ec/map{p}", timeout=60)
+            if r.status_code == 200:
+                out[p] |= {ln.split("ec:")[-1].strip() for ln in r.text.splitlines() if "ec:" in ln}
+        except Exception:
+            pass
+    out = {p: sorted(v) for p, v in out.items()}
+    f.write_text(json.dumps(out))
+    return out
+
+
+def chemo_reference_set(ctx, genera):
+    """Souches types (NCBI, matériel type) de chaque genre : une assemblée par espèce."""
+    rows = []
+    for gname in genera:
+        cands = defaultdict(list)
+        try:
+            reps = ncbi_type_reports(ctx, gname)
+        except Exception as e:
+            log.warning(f"[Chimio] {gname} : NCBI inaccessible ({e})")
+            continue
+        for rep in reps:
+            s_ = summarise_report(rep)
+            sp_ = s_["species_ncbi"]
+            if not sp_.startswith(gname + " ") or " sp." in s_["organism_ncbi"] + " ":
+                continue
+            cands[" ".join(s_["organism_ncbi"].replace("[", "").replace("]", "").split()[:4]) if "subsp." in s_["organism_ncbi"] else sp_].append(s_)
+        nmax = int(ctx.cfg.get("chemotax_max_per_genus", 40))
+        sel = [pick_best(v) | {"name": k} for k, v in sorted(cands.items())][:nmax]
+        for s_ in sel:
+            rows.append({"genus": gname, "name": s_["name"], "strain": s_["strain"], "assembly": s_["assembly"],
+                         "paired": s_["paired"]})
+        log.info(f"[Chimio] {gname} : {len(sel)} souche(s) type(s) avec génome")
+    return pd.DataFrame(rows)
+
+
+def chemo_bvbrc_ids(ctx, ref):
+    """Assemblée NCBI -> identifiant de génome BV-BRC (GCA puis GCF)."""
+    accs = [a for a in list(ref["assembly"]) + list(ref["paired"]) if a]
+    found = {}
+    for k in range(0, len(accs), 40):
+        chunk = accs[k:k + 40]
+        js = bvbrc_get(ctx, f"genome/?in(assembly_accession,({','.join(chunk)}))&select(genome_id,assembly_accession,genome_name,cds)&limit(1000)")
+        best = {}
+        for x in js or []:  # plusieurs enregistrements possibles (ex. plasmide seul) : on garde le plus complet
+            try:
+                ncds = int(x.get("cds") or 0)
+            except ValueError:
+                ncds = 0
+            if ncds >= 500 and ncds > best.get(x["assembly_accession"], (0, ""))[0]:
+                best[x["assembly_accession"]] = (ncds, x["genome_id"])
+        found.update({k: v[1] for k, v in best.items()})
+    ref["bvbrc_id"] = [found.get(a) or found.get(p) or "" for a, p in zip(ref["assembly"], ref["paired"])]
+    return ref
+
+
+def chemo_counts_bvbrc(ctx, gid, cache_dir):
+    f = cache_dir / f"{gid}.json"
+    if f.exists():
+        return json.loads(f.read_text())
+    rows = []
+    for p in CHEMO_PATHWAYS:  # une requête par voie (le filtre in() de l'API perd des lignes)
+        js = bvbrc_get(ctx, f"pathway/?and(eq(genome_id,{gid}),eq(pathway_id,{p}))&select(pathway_id,ec_number,patric_id)&limit(25000)")
+        if js is None:
+            return None
+        rows += js
+    cnt = defaultdict(int)
+    for x in rows:
+        cnt[f"{x['pathway_id']}|{str(x['ec_number']).strip().rstrip('.')}"] += 1
+    f.write_text(json.dumps(cnt))
+    return cnt
+
+
+def chemo_counts_export(path, ecmaps):
+    """Export d'annotation BV-BRC (onglet Features ou Pathways, CSV/TSV/XLSX) -> comptes (voie|EC)."""
+    p = Path(path)
+    try:
+        df = pd.read_excel(p, dtype=str) if p.suffix.lower() in (".xlsx", ".xls") else \
+            pd.read_csv(p, sep=None, engine="python", dtype=str)
+    except Exception:
+        return None
+    df = df.fillna("")
+    cols = {c.lower().replace(" ", "_"): c for c in df.columns}
+    cnt = defaultdict(int)
+    if "pathway_id" in cols and ("ec_number" in cols or "ec" in cols):
+        ecc = cols.get("ec_number", cols.get("ec"))
+        for pid, ec in zip(df[cols["pathway_id"]], df[ecc]):
+            pid = re.sub(r"\D", "", str(pid)).zfill(5)
+            if pid in CHEMO_PATHWAYS and ec:
+                cnt[f"{pid}|{str(ec).strip().rstrip('.')}"] += 1
+        return cnt
+    rx = re.compile(r"EC[\s:]*(\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-))")
+    for _, r in df.iterrows():
+        for ec in set(rx.findall(" ".join(map(str, r.values)))):
+            for pid, ecs in ecmaps.items():
+                if ec in ecs:
+                    cnt[f"{pid}|{ec}"] += 1
+    return cnt
+
+
+def user_annotation_files(ctx):
+    d = user_genome_dir(ctx)
+    return {f: f for f in d.iterdir() if f.is_file() and re.search(r"[_\-\s]BV-?BRC\.(tsv|csv|txt|xlsx|xls)$", f.name, re.I)}
+
+
+def conf_ellipse(ax, pts, color):
+    from matplotlib.patches import Ellipse
+    if len(pts) < 3:
+        return
+    cov = np.cov(pts.T)
+    vals, vecs = np.linalg.eigh(cov)
+    order = vals.argsort()[::-1]
+    vals, vecs = vals[order], vecs[:, order]
+    ang = np.degrees(np.arctan2(*vecs[:, 0][::-1]))
+    w, h = 2 * np.sqrt(np.maximum(vals, 0) * 5.991)
+    ax.add_patch(Ellipse(pts.mean(0), w, h, angle=ang, color=color, alpha=0.2, lw=0))
+
+
+def step_chemotax(ctx):
+    """Chimiotaxonomie in silico : profils de gènes (EC) des voies KEGG des acides gras, lipides polaires,
+    peptidoglycane et quinones ; PCA, PCoA Bray–Curtis, distances aux centroïdes des genres, Ward, marqueurs."""
+    genera_cfg = [g.strip().capitalize() for g in re.split(r"[,;\n]+", str(ctx.cfg.get("chemotax_genera", "") or "")) if g.strip()]
+    gt = ctx.analysis_set()
+    target = gt.loc[gt.role == "ingroup", "species"].iloc[0].split()[0] if (gt.role == "ingroup").any() else ctx.name
+    if not genera_cfg:
+        (ctx.d["chemo"] / "A_LIRE.txt").write_text(
+            "Chimiotaxonomie in silico non lancée : indiquez les genres voisins à comparer\n"
+            "(option chemotax_genera dans config.yaml, ou champ « Genres voisins » du site), par exemple :\n"
+            "chemotax_genera: \"Saccharopolyspora, Lentzea, Saccharothrix, Nocardiopsis\"\n")
+        log.info("[Chimio] Aucun genre voisin indiqué (chemotax_genera) : étape ignorée")
+        return
+    genera = [target] + [g for g in genera_cfg if g != target]
+    cache = ctx.d["chemo"] / "cache_BV-BRC"
+    cache.mkdir(exist_ok=True)
+    ecmaps = kegg_ec_maps(ctx)
+    ref = chemo_reference_set(ctx, genera)
+    if ref.empty:
+        raise RuntimeError("Aucune souche type trouvée pour les genres indiqués")
+    ref = chemo_bvbrc_ids(ctx, ref)
+    counts, report = {}, []
+    for _, r in ref.iterrows():
+        if not r["bvbrc_id"]:
+            report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"], "Annotation": "",
+                           "Status": "excluded: genome not found in BV-BRC"})
+            continue
+        c = chemo_counts_bvbrc(ctx, r["bvbrc_id"], cache)
+        if c is None:
+            report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"], "Annotation": r["bvbrc_id"],
+                           "Status": "excluded: BV-BRC query failed"})
+            continue
+        counts[r["name"]] = c
+        report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"],
+                       "Annotation": f"BV-BRC genome {r['bvbrc_id']}", "Status": "included"})
+    genus_of = dict(zip(ref["name"], ref["genus"]))
+    # vos souches : export d'annotation BV-BRC déposé dans mes_genomes (<nom>_BVBRC.tsv/.csv/.xlsx)
+    queries = []
+    users = gt[gt.role == "user"]
+    ann = user_annotation_files(ctx)
+    for _, u in users.iterrows():
+        stem = safe_id(u["species"])
+        hit = [f for f in ann if safe_id(re.sub(r"[_\-\s]BV-?BRC$", "", f.stem, flags=re.I)) == stem]
+        lab = u["species"].replace(" sp. ", " sp. ") if " sp. " in u["species"] else u["species"]
+        if not hit:
+            report.append({"Strain": lab, "Genus": "query", "Assembly": "local genome", "Annotation": "",
+                           "Status": f"excluded: no BV-BRC annotation file ({stem}_BVBRC.tsv) in mes_genomes"})
+            continue
+        c = chemo_counts_export(hit[0], ecmaps)
+        if not c:
+            report.append({"Strain": lab, "Genus": "query", "Assembly": "local genome", "Annotation": hit[0].name,
+                           "Status": "excluded: annotation file not readable / no EC numbers"})
+            continue
+        counts[lab] = c
+        queries.append(lab)
+        report.append({"Strain": lab, "Genus": "query", "Assembly": "local genome",
+                       "Annotation": f"BV-BRC export ({hit[0].name})", "Status": "included (query strain)"})
+    pd.DataFrame(report).to_csv(ctx.d["chemo"] / "chemotaxonomy_strains_report.tsv", sep="\t", index=False)
+    refs_in = [n for n in counts if n not in queries]
+    if len(refs_in) < 5 or len({genus_of[n] for n in refs_in}) < 2:
+        raise RuntimeError("Trop peu de souches de référence annotées dans BV-BRC (au moins 5, dans 2 genres)")
+    # matrice souche x gène (voie|EC) — lignes : liste KEGG intégrée + toutes les EC observées
+    keys = [f"{p}|{e}" for p, ecs in CHEMO_EC_FALLBACK.items() for e in ecs]
+    for c in counts.values():
+        keys += [k for k in c if k not in keys and k.split("|")[0] in CHEMO_PATHWAYS]
+    keys = sorted(dict.fromkeys(keys), key=lambda k: (list(CHEMO_PATHWAYS).index(k.split("|")[0]), keys.index(k)))
+    order = queries + sorted(refs_in, key=lambda n: (genera.index(genus_of[n]), n))
+    M = pd.DataFrame({n: [int(counts[n].get(k, 0)) for k in keys] for n in order}, index=keys)
+    ds = pd.DataFrame({"Pathway name": [CHEMO_PATHWAYS[k.split("|")[0]] for k in keys],
+                       "Pathway ID": [str(int(k.split("|")[0])) for k in keys], "EC number": [k.split("|")[1] for k in keys]})
+    ds = pd.concat([ds, M.reset_index(drop=True)], axis=1)
+    ds.loc[ds["Pathway ID"].duplicated(), ["Pathway name", "Pathway ID"]] = ""
+    ds.to_excel(ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", index=False)
+    # ---- statistiques
+    X = M.T.astype(float)                       # souches x gènes
+    R = X.loc[refs_in]
+    keep = R.std(ddof=0) > 0
+    R, Xk = R.loc[:, keep], X.loc[:, keep]
+    mu, sd = R.mean(), R.std(ddof=0)
+    Zr = ((R - mu) / sd).values
+    U, Sv, Vt = np.linalg.svd(Zr - Zr.mean(0), full_matrices=False)
+    var = Sv ** 2 / (Sv ** 2).sum()
+    cum = np.cumsum(var)
+    K = int(np.searchsorted(cum, float(ctx.cfg.get("chemotax_variance", 0.80))) + 1)
+    proj = lambda Z: (Z - Zr.mean(0)) @ Vt.T
+    Pall = pd.DataFrame(proj(((Xk - mu) / sd).values), index=Xk.index)
+    gen_arr = {g: [n for n in refs_in if genus_of[n] == g] for g in genera if any(genus_of[n] == g for n in refs_in)}
+    cent = {g: Pall.loc[v].values.mean(0) for g, v in gen_arr.items()}
+    within = {g: np.linalg.norm(Pall.loc[v].values[:, :K] - cent[g][:K], axis=1) for g, v in gen_arr.items()}
+    from scipy.spatial.distance import pdist, squareform
+    from scipy.cluster.hierarchy import linkage, dendrogram
+    Dbc = squareform(pdist(X.values, metric="braycurtis"))
+    n_ = len(Dbc)
+    J = np.eye(n_) - np.ones((n_, n_)) / n_
+    Bm = -0.5 * J @ (Dbc ** 2) @ J
+    ev, evec = np.linalg.eigh(Bm)
+    idx = ev.argsort()[::-1]
+    ev, evec = ev[idx], evec[:, idx]
+    pos = ev > 1e-12
+    pco = evec[:, pos] * np.sqrt(ev[pos])
+    pco_var = ev[pos] / ev[pos].sum()
+    Pco = pd.DataFrame(pco[:, :2], index=X.index)
+    pco_cent = {g: Pco.loc[v].values.mean(0) for g, v in gen_arr.items()}
+    res = {"K": K, "cumK": float(cum[K - 1]), "pc1": float(var[0]), "pc2": float(var[1]),
+           "pco1": float(pco_var[0]), "pco2": float(pco_var[1]), "n_genes": int(len(keys)), "n_ref": len(refs_in),
+           "genera": {g: len(v) for g, v in gen_arr.items()}, "queries": {}}
+    Kmax = min(len(var), K + 5)
+    for q in queries:
+        d = {g: float(np.linalg.norm(Pall.loc[q].values[:K] - cent[g][:K])) for g in gen_arr}
+        dk = {g: [float(np.linalg.norm(Pall.loc[q].values[:k] - cent[g][:k])) for k in range(2, Kmax + 1)] for g in gen_arr}
+        near = sorted(d, key=d.get)
+        res["queries"][q] = {"dist": d, "nearest": near, "within": {g: [float(within[g].mean()), float(within[g].std())] for g in gen_arr},
+                             "pc": [float(Pall.loc[q, 0]), float(Pall.loc[q, 1])],
+                             "pco_d": {g: float(np.linalg.norm(Pco.loc[q].values - pco_cent[g])) for g in gen_arr},
+                             "always_nearest": all(min(dk, key=lambda g: dk[g][i]) == near[0] for i in range(len(range(2, Kmax + 1)))),
+                             "dk": dk}
+    Zw = linkage(Pall.values[:, :K], method="ward")
+    # ---- marqueurs (Table S1 + enzymes les plus discriminantes, calculées)
+    def present(n, ec):
+        return any(counts[n].get(f"{p}|{ec}", 0) > 0 for p in CHEMO_PATHWAYS)
+    mrows = []
+    for path_, gene, prod, ec, trait in CHEMO_MARKERS:
+        row = {"Pathway": path_, "Gene": gene, "Product": prod, "EC": ec, "Predicted trait": trait}
+        for q in queries:
+            row[q] = "+" if present(q, ec) else "−"
+        for g, v in gen_arr.items():
+            row[g] = f"{sum(present(n, ec) for n in v)}/{len(v)}"
+        mrows.append(row)
+    tS1 = pd.DataFrame(mrows)
+    tS1.to_excel(ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx", index=False)
+    disc = []
+    gl = list(gen_arr)
+    if len(gl) >= 2:
+        g0 = target if target in gen_arr else gl[0]
+        others = [g for g in gl if g != g0]
+        ecs_all = sorted({k.split("|")[1] for k in keys if not k.split("|")[1].endswith("-")})
+        for ec in ecs_all:
+            f0 = np.mean([present(n, ec) for n in gen_arr[g0]])
+            for g in others:
+                f1 = np.mean([present(n, ec) for n in gen_arr[g]])
+                disc.append({"EC": ec, "Pathway(s)": "; ".join(CHEMO_PATHWAYS[p] for p in CHEMO_PATHWAYS if f"{p}|{ec}" in keys),
+                             f"% {g0}": round(100 * f0), "Compared genus": g, "% compared genus": round(100 * f1),
+                             "Difference (points)": round(100 * (f0 - f1)),
+                             **{q: ("+" if present(q, ec) else "−") for q in queries}})
+        pd.DataFrame(disc).assign(absd=lambda d: d["Difference (points)"].abs()).sort_values("absd", ascending=False) \
+            .drop(columns="absd").head(40).to_excel(ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", index=False)
+    (ctx.d["chemo"] / "chemotaxonomy_results.json").write_text(json.dumps(res, indent=1))
+    chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, tS1, target)
+    chemo_sections(ctx, res, tS1, gen_arr, queries, target)
+    log.info(f"[Chimio] {len(refs_in)} souches de référence, {len(queries)} souche(s) étudiée(s), {len(keys)} gènes, "
+             f"K = {K} -> 09_Chemotaxonomy/")
+
+
+GENUS_COLORS = ["#6a3d9a", "#e31a1c", "#b15928", "#33a02c", "#1f78b4", "#ff7f00", "#a6cee3", "#fb9a99", "#b2df8a", "#cab2d6"]
+
+
+def chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, tS1, target):
+    from scipy.cluster.hierarchy import dendrogram
+    col = {g: GENUS_COLORS[k % len(GENUS_COLORS)] for k, g in enumerate(gen_arr)}
+    q0 = queries[0] if queries else None
+    fig = plt.figure(figsize=(17, 11.5))
+    gs = fig.add_gridspec(2, 4, height_ratios=[1, 1.35], hspace=0.38, wspace=0.32)
+    # (A) PCA
+    for k, (P, title, cc, xl, yl) in enumerate([
+            (Pall.iloc[:, :2], "(A) PCA ordination", cent, f"PC1 ({100 * var[0]:.1f}%)", f"PC2 ({100 * var[1]:.1f}%)"),
+            (Pco, "(B) PCoA ordination (Bray–Curtis)", pco_cent, f"PCoA1 ({100 * pco_var[0]:.1f}%)", f"PCoA2 ({100 * pco_var[1]:.1f}%)")]):
+        ax = fig.add_subplot(gs[0, k])
+        for g, v in gen_arr.items():
+            pts = P.loc[v].values[:, :2]
+            conf_ellipse(ax, pts, col[g])
+            ax.scatter(pts[:, 0], pts[:, 1], s=14, color=col[g], label=f"{g} (n={len(v)})", zorder=3)
+        if target in cc:
+            c2 = np.asarray(cc[target])[:2]
+            ax.scatter(*c2, marker="X", s=140, color=col[target], edgecolor="black", zorder=4, label=f"{target} centroid")
+        for q in queries:
+            ax.scatter(*P.loc[q].values[:2], marker="*", s=260, color="black", zorder=5, label=f"{q} (query)")
+            if target in cc:
+                c2 = np.asarray(cc[target])[:2]
+                ax.plot([P.loc[q].values[0], c2[0]], [P.loc[q].values[1], c2[1]], "k--", lw=1)
+                dd = np.linalg.norm(P.loc[q].values[:2] - c2)
+                ax.annotate(f"D = {dd:.2f}", P.loc[q].values[:2], xytext=(8, -14), textcoords="offset points", fontsize=8,
+                            bbox=dict(boxstyle="round", fc="white", ec="black", lw=0.6))
+        ax.axhline(0, color="grey", lw=0.5, ls="--")
+        ax.axvline(0, color="grey", lw=0.5, ls="--")
+        for t in ax.get_legend_handles_labels()[1]:
+            pass
+        handles, labs = ax.get_legend_handles_labels()
+        ax.legend(handles, labs, fontsize=6.5, loc="best", frameon=True,
+                  prop={"style": "italic", "size": 6.5})
+        ax.set_title(title, fontsize=10, fontweight="bold", loc="left")
+        ax.set_xlabel(xl, fontsize=8)
+        ax.set_ylabel(yl, fontsize=8)
+        ax.tick_params(labelsize=7)
+    # (C) distances aux centroïdes
+    ax = fig.add_subplot(gs[0, 2])
+    if q0:
+        R = res["queries"][q0]
+        gs_ = R["nearest"][::-1]
+        ax.barh(range(len(gs_)), [R["dist"][g] for g in gs_], color=[col[g] for g in gs_], edgecolor="black")
+        for k, g in enumerate(gs_):
+            ax.text(R["dist"][g] + 0.1, k + 0.25, f"{R['dist'][g]:.2f}", fontsize=8, fontweight="bold")
+            m, s_ = R["within"][g]
+            ax.errorbar(m, k, xerr=s_, fmt="s", color="grey", ms=5, capsize=3, label="Within-group mean ± SD" if k == 0 else None)
+        bar0 = ax.patches[len(gs_) - 1]
+        bar0.set_edgecolor("#f2c200")
+        bar0.set_linewidth(3)
+        ax.set_yticks(range(len(gs_)))
+        ax.set_yticklabels(gs_, fontstyle="italic", fontsize=9)
+        ax.legend(fontsize=7, loc="lower right")
+    ax.set_xlabel(f"Euclidean distance (K={K}, {100 * res['cumK']:.0f}% var)", fontsize=8)
+    ax.set_title("(C) Distance to genus centroids", fontsize=10, fontweight="bold", loc="left")
+    ax.tick_params(labelsize=7)
+    # (D) stabilité selon K
+    ax = fig.add_subplot(gs[0, 3])
+    if q0:
+        ks = list(range(2, Kmax + 1))
+        for g in gen_arr:
+            ax.plot(ks, res["queries"][q0]["dk"][g], marker="o", ms=3, color=col[g], label=g)
+        ax.axvline(K, color="black", ls="--", lw=1, label=f"K={K} ({100 * res['cumK']:.0f}% var)")
+        ax.legend(fontsize=6.5, prop={"style": "italic", "size": 6.5})
+    ax.set_xlabel("Number of principal components (K)", fontsize=8)
+    ax.set_ylabel("Euclidean distance to centroid", fontsize=8)
+    ax.set_title("(D) Distance stability across K", fontsize=10, fontweight="bold", loc="left")
+    ax.tick_params(labelsize=7)
+    # (E) Ward
+    ax = fig.add_subplot(gs[1, :])
+    labs = list(Pall.index)
+    dn = dendrogram(Zw, labels=labs, ax=ax, color_threshold=0, above_threshold_color="black", leaf_font_size=6.5,
+                    leaf_rotation=90)
+    for t in ax.get_xticklabels():
+        nm = t.get_text()
+        t.set_color("black" if nm in queries else col.get(genus_of.get(nm, ""), "black"))
+        t.set_fontstyle("italic")
+        if nm in queries:
+            t.set_fontweight("bold")
+    ax.set_ylabel("Ward distance", fontsize=9)
+    ax.set_title(f"(E) Hierarchical clustering (Ward's method, K={K} PCs)", fontsize=10, fontweight="bold", loc="left")
+    for sp_ in ("top", "right"):
+        ax.spines[sp_].set_visible(False)
+    out = ctx.d["chemo"] / "Fig_chemotaxonomy.png"
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
+    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+    plt.close(fig)
+    # dot plot des marqueurs (Fig. S1)
+    gl = list(gen_arr)
+    cols_ = queries[:1] + gl
+    fig, ax = plt.subplots(figsize=(1.0 + 0.75 * len(cols_), 0.36 * len(tS1) + 2.2))
+    cmap = plt.cm.Blues
+    for i, r in tS1.reset_index(drop=True).iterrows():
+        y = len(tS1) - 1 - i
+        for j, c in enumerate(cols_):
+            if c in queries:
+                ax.scatter(j, y, s=80, facecolor="#08306b" if r[c] == "+" else "white", edgecolor="#08306b", lw=1.2)
+            else:
+                a, b = map(int, r[c].split("/"))
+                pct = 100 * a / b if b else 0
+                ax.scatter(j, y, s=25 + 1.3 * pct, color=cmap(0.25 + 0.75 * pct / 100), edgecolor="#08306b", lw=0.4)
+                ax.text(j + 0.22, y, f"{pct:.0f}", va="center", fontsize=5.5)
+    ax.set_yticks(range(len(tS1)))
+    ax.set_yticklabels([f"{g} ({e})" for g, e in zip(tS1["Gene"][::-1], tS1["EC"][::-1])], fontsize=7, fontstyle="italic")
+    ax.set_xticks(range(len(cols_)))
+    ax.set_xticklabels([c if c in queries else f"{c} (n = {len(gen_arr[c])})" for c in cols_], rotation=45, ha="left",
+                       fontsize=7, fontstyle="italic")
+    ax.xaxis.tick_top()
+    ax.set_xlim(-0.6, len(cols_) - 0.2)
+    ax.set_ylim(-0.8, len(tS1) - 0.2)
+    for sp_ in ax.spines.values():
+        sp_.set_visible(False)
+    ax.axvline(0.5, color="grey", lw=0.6)
+    for b_ in [i for i in range(1, len(tS1)) if tS1["Pathway"].iloc[i] != tS1["Pathway"].iloc[i - 1]]:
+        ax.axhline(len(tS1) - b_ - 0.5, color="grey", lw=0.4)
+    ax.text(0, -1.6, f"{q0 or 'query strain'}: ● present  ○ absent;  genera: % of type strains (dot size and colour)", fontsize=6.5)
+    out = ctx.d["chemo"] / "FigS_chemotax_dotplot.png"
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
+    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+    plt.close(fig)
+
+
+def chemo_texts(ctx, res, tS1, queries, rb):
+    """Paragraphes (anglais) Méthodes / Résultats / Légendes de la chimiotaxonomie, références via rb."""
+    gtxt = ", ".join(f"*{g}*: {n}" for g, n in res["genera"].items())
+    q0 = queries[0] if queries else None
+    ql = (q0.split()[-1] if " sp. " in q0 else md_species(q0)) if q0 else tbc("strain")
+    vers = tool_versions(ctx)
+    pv = 100 * float(ctx.cfg.get("chemotax_variance", 0.80))
+    M = [f"Chemotaxonomic gene profiles were constructed for {('strain ' + ql) if q0 else 'the type strains studied'} and for a "
+         f"reference set of {res['n_ref']} type strains of {len(res['genera'])} genera ({gtxt}; Dataset S1). "
+         + (f"Strain {ql} was annotated with the BV-BRC Comprehensive Genome Analysis service {rb.cite('bvbrc')}; the reference "
+            f"strains were taken from their BV-BRC annotations. " if q0 else
+            f"Reference strains were taken from their BV-BRC annotations {rb.cite('bvbrc')}. ")
+         + f"Profiles were based on the enzyme (EC number) counts of the KEGG pathways for cellular fatty acids (KEGG maps 00061, "
+         f"01040, 00071, 00062 and 00592), polar lipids (00564 and 00565), peptidoglycan (00550) and respiratory quinones (00130) "
+         f"{rb.cite('kegg')}, and were organised into a strain × gene matrix of {res['n_genes']} chemotaxonomic genes. Analyses were "
+         f"run in Python {vers.get('Python', '?')} with NumPy {rb.cite('numpy')} and SciPy v{vers.get('SciPy', '?')} {rb.cite('scipy')}.",
+         f"Gene counts were z-score standardised with reference-strain statistics only, and "
+         f"{('strain ' + ql + ' was') if q0 else 'the query strains were'} projected into the reference space. Principal "
+         f"component analysis (PCA) {rb.cite('pca')} was run on the standardised reference matrix, and the number of components (K) "
+         f"retained was the minimum explaining at least {pv:.0f}% of the cumulative variance. Euclidean distances to the genus "
+         f"centroids were calculated in K-dimensional PCA space and for K = 2 to K + 5 components. Hierarchical clustering used "
+         f"Ward's minimum variance method {rb.cite('ward1963', 'murtagh2014')} on the first K components.",
+         f"As an independent ordination, Bray–Curtis dissimilarities {rb.cite('braycurtis')} were computed from the raw gene counts "
+         f"of all strains, and principal coordinates analysis (PCoA) {rb.cite('gower1966')} was run on the dissimilarity matrix. "
+         f"Negative eigenvalues were discarded, and the variance explained by each axis was expressed relative to the sum of the "
+         f"positive eigenvalues.",
+         f"For each of {len(tS1)} diagnostic marker enzymes, the presence of the gene in {('strain ' + ql) if q0 else 'each strain'} "
+         f"and the proportion of reference type strains carrying it in each genus were recorded (Table S1)."]
+    Rp = []
+    if q0 and q0 in res["queries"]:
+        R = res["queries"][q0]
+        nn = R["nearest"]
+        dtxt = (", followed by " + ", ".join(f"*{g}* (D = {R['dist'][g]:.2f})" for g in nn[1:])) if len(nn) > 1 else ""
+        m, s_ = R["within"][nn[0]]
+        Rp.append(f"Principal component analysis of the chemotaxonomic gene profiles required K = {res['K']} components to capture "
+                  f"at least {pv:.0f}% of the cumulative variance ({100 * res['cumK']:.1f}%), and the first two components explained "
+                  f"{100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of it. In the PCA ordination, strain {ql} (PC1 = "
+                  f"{R['pc'][0]:.2f}, PC2 = {R['pc'][1]:.2f}) lay closest to the *{nn[0]}* type strains (Fig. X A). In the "
+                  f"Bray–Curtis PCoA, in which the first two axes explained {100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the "
+                  f"variance, strain {ql} was {R['pco_d'][nn[0]]:.2f} units from the *{nn[0]}* centroid (Fig. X B). "
+                  f"{tbc('describe the position of the genus clusters')}")
+        Rp.append(f"In K-dimensional PCA space, strain {ql} was nearest to the *{nn[0]}* centroid (D = {R['dist'][nn[0]]:.2f}){dtxt} "
+                  f"(Fig. X C). The distance to the *{nn[0]}* centroid was {'below' if R['dist'][nn[0]] < m else 'above'} the "
+                  f"within-genus mean of *{nn[0]}* ({m:.2f} ± {s_:.2f}). *{nn[0]}* was "
+                  + ("the closest genus for every number of components tested" if R["always_nearest"] else
+                     "not the closest genus for every number of components tested")
+                  + f" (K = 2 to {res['K'] + 5}; Fig. X D). {tbc('position of the strain in the Ward dendrogram (Fig. X E)')}")
+        if q0 in tS1.columns:
+            pres = [g for g, q in zip(tS1["Gene"], tS1[q0]) if q == "+"]
+            absn = [g for g, q in zip(tS1["Gene"], tS1[q0]) if q != "+"]
+            Rp.append(f"Strain {ql} carried {len(pres)} of the {len(tS1)} diagnostic marker genes "
+                      f"({', '.join('*' + x + '*' for x in pres)}) and lacked {', '.join('*' + x + '*' for x in absn) or 'none'} "
+                      f"(Fig. S1, Table S1). {tbc('markers that separate the closest genera (see TableS2_discriminating_enzymes.xlsx)')}")
+    else:
+        Rp.append(tbc("no annotation of the query strain was provided: add its BV-BRC annotation export"))
+    L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
+         f"type strains of {len(res['genera'])} genera. (A) PCA ordination of standardised chemotaxonomic gene counts; ellipses, "
+         f"95% confidence ellipses per genus; PC1 and PC2 explain {100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of the "
+         f"variance. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
+         f"{100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the variance. (C) Euclidean distance to the genus centroids in "
+         f"K-dimensional PCA space (K = {res['K']}, {100 * res['cumK']:.1f}% of the variance); grey squares, mean within-genus "
+         f"distances (± SD). (D) Euclidean distance across numbers of principal components; dashed line, K = {res['K']}. (E) Ward "
+         f"hierarchical clustering on the first {res['K']} principal components; strain labels are coloured by genus.",
+         f"Diagnostic chemotaxonomic marker enzymes in {('strain ' + ql) if q0 else 'the query strain'} and the reference genera. "
+         f"Filled and open circles, gene present or absent; dot size and colour, percentage of type strains of each genus carrying "
+         f"the gene."]
+    return {"methods": M, "results": Rp, "legends": L}
+
+
+def chemo_load(ctx):
+    f = ctx.d["chemo"] / "chemotaxonomy_results.json"
+    t = ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx"
+    if not (f.exists() and t.exists()):
+        return None
+    res = json.loads(f.read_text())
+    return res, pd.read_excel(t, dtype=str).fillna(""), list(res.get("queries", {}).keys())
+
+
+def chemo_sections(ctx, res, tS1, gen_arr, queries, target):
+    """Document Word « sections chimiotaxonomie » au format de celui de la collègue."""
+    from docx import Document
+    tmpl = Path(__file__).with_name("ijsem_template.docx")
+    doc = Document(str(tmpl)) if tmpl.exists() else Document()
+    doc.core_properties.author = ""
+    rb = RefBook(None)
+    T = chemo_texts(ctx, res, tS1, queries, rb)
+    st = {x.name for x in doc.styles}
+    H = lambda t: doc.add_paragraph(t, style="Heading 2" if "Heading 2" in st else None)
+    P = lambda t: add_rich(doc.add_paragraph(), t)
+    doc.add_paragraph(f"In silico chemotaxonomy — {ctx.name}", style="Heading 1" if "Heading 1" in st else None)
+    P("Draft for insertion into the manuscript (also inserted automatically in Manuscript_IJSEM). Reference numbers are local "
+      "to this document. Yellow = to check or complete.")
+    H("Methods — In silico chemotaxonomic analysis")
+    for t in T["methods"]:
+        P(t)
+    H("Results — In silico chemotaxonomic analysis")
+    for t in T["results"]:
+        P(t)
+    H("Figure and supplementary legends")
+    P("Fig. X. " + T["legends"][0])
+    P("Fig. S1. " + T["legends"][1])
+    P(f"Table S1. Diagnostic chemotaxonomic marker enzymes: presence in the query strain and number of type strains per genus "
+      f"carrying each gene.")
+    P(f"Table S2. Enzymes that best separate the genus studied from each compared genus (difference in the percentage of type "
+      f"strains carrying the gene).")
+    P(f"Dataset S1. Chemotaxonomic gene matrix (EC number counts) of the query strain(s) and the {res['n_ref']} reference type strains.")
+    H("References")
+    for k_, key in enumerate(rb.order, 1):
+        doi = METHOD_REFS[key][1]
+        doc.add_paragraph(f"{k_}.\t{rb.text(key)}" + (f" DOI: {doi}." if doi and not doi.startswith("http") else ""))
+    doc.save(ctx.d["chemo"] / "Chemotaxonomy_sections.docx")
+
+
 def step_figures(ctx):
     """Redessine toutes les figures (PNG + PDF + SVG) à partir des résultats déjà calculés.
     Rapide (aucun calcul refait) : exécutée à chaque lancement, pour que les figures suivent toujours
@@ -3902,7 +4655,8 @@ def step_figures(ctx):
         labels = {i: italic_label(g_.loc[i, "species"], strain_T(g_.loc[i, "strain"]), f"({accession_genome(g_.loc[i])})")
                   for i in keep}
         split_heatmap(ani_s.loc[keep, keep], aai.reindex(index=keep, columns=keep), labels,
-                      ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=set(focal))
+                      ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=set(focal),
+                      decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0))
         done.append("Fig2")
     except Exception as e:
         log.warning(f"[Figures] heatmap non redessinée : {e}")
@@ -3922,7 +4676,7 @@ def step_figures(ctx):
             except Exception as e:
                 log.warning(f"[Figures] {name} non redessinée : {e}")
     labg = tree_labels(gt, genome_acc=True)
-    for name, kind, ms, og_ in [("Fig4_core_genome_bac120", "sh", 50, og16), ("Fig1_GBDP_TYGS", "bootstrap", 50, None)]:
+    for name, kind, ms, og_ in [("Fig4_core_genome_bac120", core_support_kind(core_saved(ctx)), 50, og16), ("Fig1_GBDP_TYGS", "bootstrap", 50, None)]:
         nwk = ctx.p("fig", f"{name}.nwk")
         if nwk.exists():
             try:
@@ -3940,7 +4694,7 @@ def step_figures(ctx):
 
 
 STEP_FUNCS = {"lpsn": step_lpsn, "genomes": step_genomes, "rrna16s": step_rrna16s, "articles": step_articles,
-              "ani": step_ani, "trees16s": step_trees16s, "coretree": step_coretree, "tygs": step_tygs,
+              "ani": step_ani, "trees16s": step_trees16s, "coretree": step_coretree, "chemotax": step_chemotax, "tygs": step_tygs,
               "figures": step_figures, "tables": step_tables, "article": step_article}
 ALWAYS_RERUN = {"tygs", "figures", "tables", "article"}  # dépendent des résultats TYGS déposés à la main
 
@@ -4010,6 +4764,24 @@ def main():
                 steps = list(dict.fromkeys(["ani", "rrna16s", "trees16s", "coretree"] + steps))
                 steps = [x for x in STEPS if x in steps]
         sigf.write_text(sig)
+    sigchf = ctx.p("infos", ".signature_chemotax")
+    sigch = json.dumps([str(ctx.cfg.get("chemotax_genera", "")), str(ctx.cfg.get("chemotax_variance", 0.8)),
+                        sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)), user_signature(ctx)])
+    if sigch != (sigchf.read_text() if sigchf.exists() else sigch) and ctx.is_done("chemotax"):
+        log.info("[Chimio] Genres voisins ou annotations modifiés : chimiotaxonomie refaite")
+        ctx.done_flag("chemotax").unlink(missing_ok=True)
+        if a.steps != "all":
+            steps = [x for x in STEPS if x in set(steps) | {"chemotax"}]
+    sigchf.write_text(sigch)
+    sigcf = ctx.p("infos", ".signature_core")
+    sigc = json.dumps(core_settings(ctx), sort_keys=True)
+    if sigc != (sigcf.read_text() if sigcf.exists() else sigc):
+        if ctx.is_done("coretree"):
+            log.info("[Core] Réglages de l'arbre du core génome modifiés : arbre refait")
+            ctx.done_flag("coretree").unlink(missing_ok=True)
+            if a.steps != "all":
+                steps = [x for x in STEPS if x in set(steps) | {"coretree"}]
+    sigcf.write_text(sigc)
     sig16f = ctx.p("infos", ".signature_16S_Sanger")
     sig16 = sanger_signature(ctx)
     if sig16 != (sig16f.read_text() if sig16f.exists() else ""):
@@ -4032,7 +4804,7 @@ def main():
             status = STEP_FUNCS[s](ctx)
         except Exception as e:
             log.exception(f"Étape {s} en échec : {e}")
-            if s in ("articles", "coretree", "tygs", "figures"):
+            if s in ("articles", "coretree", "chemotax", "tygs", "figures"):
                 log.warning(f"On continue sans l'étape {s}.")
                 continue
             sys.exit(1)
