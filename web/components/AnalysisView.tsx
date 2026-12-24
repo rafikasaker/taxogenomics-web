@@ -14,10 +14,13 @@ const FIG_TITLES: Record<string, string> = {
   Fig4_core_genome_bac120: "Fig. 4 — Arbre core génome (bac120)",
   FigS1_16S_NJ: "Fig. S1 — Arbre 16S NJ (RapidNJ)",
   FigS2_16S_MP: "Fig. S2 — Arbre 16S MP (MPBoot)",
+  Fig_chemotaxonomy: "Chimiotaxonomie — PCA, PCoA, distances, Ward",
+  FigS_chemotax_dotplot: "Chimiotaxonomie — marqueurs diagnostiques",
 };
 
 const FOLDERS: Record<string, string> = {
   "08_Article_IJSEM": "Manuscrit",
+  "09_Chemotaxonomy": "Chimiotaxonomie",
   "07_Tableaux": "Tableaux",
   "06_Figures": "Figures",
   "05_ANI_AAI": "ANI / AAI",
@@ -108,7 +111,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
 
   const p = parseLpsn(a.lpsn_url);
   const files = a.results?.files ?? [];
-  const figs = files.filter((f) => f.folder === "06_Figures" && f.name.endsWith(".png"))
+  const figs = files.filter((f) => (f.folder === "06_Figures" || f.folder === "09_Chemotaxonomy") && f.name.endsWith(".png"))
     .sort((x, y) => x.name.localeCompare(y.name));
   const manuscript = files.find((f) => f.folder === "08_Article_IJSEM" && /^Manuscri/.test(f.name) && f.name.endsWith(".docx"));
   const pick = (folder: string, re: RegExp) => files.find((f) => f.folder === folder && re.test(f.name));
@@ -122,6 +125,10 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
     ["Caractères des espèces (Excel)", "Extraits des descriptions originales — à vérifier", pick("03_Articles", /^Literature_traits\.xlsx$/)],
     ["Interprétation taxonomique (Excel)", "Verdict pour chaque paire / chaque souche", pick("07_Tableaux", /^Taxonomic_interpretation\.xlsx$/)],
     ["Matrices ANI / AAI / dDDH (Excel)", "Toutes les valeurs", pick("07_Tableaux", /^Full_matrices.*\.xlsx$/)],
+    ["Chimiotaxonomie — sections Méthodes/Résultats (Word)", "Texte prêt à insérer, avec références", pick("09_Chemotaxonomy", /^Chemotaxonomy_sections\.docx$/)],
+    ["Chimiotaxonomie — Table S1 marqueurs (Excel)", "Présence des enzymes diagnostiques par genre", pick("09_Chemotaxonomy", /^TableS1.*\.xlsx$/)],
+    ["Chimiotaxonomie — enzymes discriminantes (Excel)", "Enzymes qui séparent le mieux les genres", pick("09_Chemotaxonomy", /^TableS2.*\.xlsx$/)],
+    ["Chimiotaxonomie — Dataset S1 matrice (Excel)", "Comptes EC par souche et par voie KEGG", pick("09_Chemotaxonomy", /^DatasetS1.*\.xlsx$/)],
   ];
   const archive = files.find((f) => f.folder === "archive");
   const grouped = useMemo(() => {
