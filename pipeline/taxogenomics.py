@@ -6038,11 +6038,11 @@ def chemo_reference_set(ctx, genera):
             if not sp_.startswith(gname + " ") or " sp." in s_["organism_ncbi"] + " ":
                 continue
             cands[" ".join(s_["organism_ncbi"].replace("[", "").replace("]", "").split()[:4]) if "subsp." in s_["organism_ncbi"] else sp_].append(s_)
-        nmax = int(ctx.cfg.get("chemotax_max_per_genus", 40))
-        sel = [pick_best(v) | {"name": k} for k, v in sorted(cands.items())][:nmax]
+        sel = [pick_best(v) | {"name": k} for k, v in sorted(cands.items())]
         for s_ in sel:
+            q_ = _qual(s_)
             rows.append({"genus": gname, "name": s_["name"], "strain": s_["strain"], "assembly": s_["assembly"],
-                         "paired": s_["paired"]})
+                         "paired": s_["paired"], "qual": q_ if q_ is not None else -1e9})
         log.info(f"[Chimio] {gname} : {len(sel)} souche(s) type(s) avec génome")
     return pd.DataFrame(rows)
 
@@ -6129,10 +6129,30 @@ def conf_ellipse(ax, pts, color):
     ax.add_patch(Ellipse(pts.mean(0), w, h, angle=ang, color=color, alpha=0.2, lw=0))
 
 
+def parse_chemo_genera(txt):
+    """« Saccharopolyspora (n=20), Lentzea:24, Nocardiopsis » -> (["Saccharopolyspora", "Lentzea", "Nocardiopsis"],
+    {"Saccharopolyspora": 20, "Lentzea": 24}). Sans nombre : toutes les souches types disponibles (plafond 40)."""
+    genera, limits = [], {}
+    for item in re.split(r"[,;\n]+", str(txt or "")):
+        item = item.strip()
+        if not item:
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z-]*)\s*(?:\(?\s*(?:n\s*)?[=:]?\s*(\d+)\s*\)?)?\s*$", item)
+        if not m:
+            log.warning(f"[Chimio] genre non compris, ignoré : {item!r}")
+            continue
+        g = m.group(1).capitalize()
+        if g not in genera:
+            genera.append(g)
+        if m.group(2) and int(m.group(2)) > 0:
+            limits[g] = int(m.group(2))
+    return genera, limits
+
+
 def step_chemotax(ctx):
     """Chimiotaxonomie in silico : profils de gènes (EC) des voies KEGG des acides gras, lipides polaires,
     peptidoglycane et quinones ; PCA, PCoA Bray–Curtis, distances aux centroïdes des genres, Ward, marqueurs."""
-    genera_cfg = [g.strip().capitalize() for g in re.split(r"[,;\n]+", str(ctx.cfg.get("chemotax_genera", "") or "")) if g.strip()]
+    genera_cfg, limits = parse_chemo_genera(ctx.cfg.get("chemotax_genera", ""))
     gt = ctx.analysis_set()
     target = gt.loc[gt.role == "ingroup", "species"].iloc[0].split()[0] if (gt.role == "ingroup").any() else ctx.name
     if not genera_cfg:
@@ -6151,6 +6171,27 @@ def step_chemotax(ctx):
         raise RuntimeError("Aucune souche type trouvée pour les genres indiqués")
     ref = chemo_bvbrc_ids(ctx, ref)
     counts, report = {}, []
+    # nombre maximal d'espèces par genre : on garde les génomes de meilleure qualité parmi ceux annotés dans BV-BRC
+    nmax_def = int(ctx.cfg.get("chemotax_max_per_genus", 40))
+    keep = []
+    for gname in genera:
+        sub = ref[ref["genus"] == gname].copy()
+        sub["_ok"] = sub["bvbrc_id"].astype(str).str.len() > 0
+        sub = sub.sort_values(["_ok", "qual", "name"], ascending=[False, False, True])
+        lim = limits.get(gname, nmax_def)
+        n_ok = 0
+        for i, r in sub.iterrows():
+            if r["_ok"] and n_ok >= lim:
+                report.append({"Strain": r["name"], "Genus": gname, "Assembly": r["assembly"], "Annotation": r["bvbrc_id"],
+                               "Status": f"excluded: limit of {lim} species for {gname} (lower genome quality)"})
+                continue
+            n_ok += int(bool(r["_ok"]))
+            keep.append(i)
+        if gname in limits:
+            log.info(f"[Chimio] {gname} : limite de {lim} espèce(s) demandée -> {min(n_ok, lim)} retenue(s) (meilleure qualité de génome)")
+            if n_ok < lim:
+                log.warning(f"[Chimio] {gname} : seulement {n_ok} souche(s) type(s) annotée(s) disponible(s) (< {lim} demandées)")
+    ref = ref.loc[keep]
     for _, r in ref.iterrows():
         if not r["bvbrc_id"]:
             report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"], "Annotation": "",
