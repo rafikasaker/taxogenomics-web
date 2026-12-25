@@ -6286,96 +6286,148 @@ GENUS_COLORS = ["#6a3d9a", "#e31a1c", "#b15928", "#33a02c", "#1f78b4", "#ff7f00"
 
 
 def chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, tS1, target):
+    with plt.rc_context({"font.family": "DejaVu Sans", "mathtext.fontset": "dejavusans", "mathtext.default": "regular"}):
+        _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, target)
+    # dot plot des marqueurs (Fig. S1)
+    chemo_dotplot(ctx, tS1, gen_arr, queries)
+
+
+def _it(txt):
+    """Texte en italique (mathtext), espaces conservées."""
+    return r"$\it{" + str(txt).replace(" ", r"\ ") + "}$"
+
+
+def _species_label_math(nm, query=False):
+    """Nom d'espèce en italique ; « Genus sp. H148T » -> Genus sp. H148ᵀ (sp. et code en romain)."""
+    nm = str(nm)
+    m = re.match(r"^(\S+) sp\.? (.+)$", nm)
+    if m:
+        return _it(m.group(1)) + " sp. " + _strain_mathtext(m.group(2))
+    w = nm.split(" subsp. ")
+    out = _it(w[0]) + ((" subsp. " + _it(w[1])) if len(w) > 1 else "")
+    return out
+
+
+def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, target):
+    """Figure de chimiotaxonomie au format du modèle du labo (A PCA, B PCoA, C distances, D stabilité, E Ward)."""
     from scipy.cluster.hierarchy import dendrogram
-    col = {g: GENUS_COLORS[k % len(GENUS_COLORS)] for k, g in enumerate(gen_arr)}
     q0 = queries[0] if queries else None
-    fig = plt.figure(figsize=(17, 11.5))
-    gs = fig.add_gridspec(2, 4, height_ratios=[1, 1.35], hspace=0.38, wspace=0.32)
-    # (A) PCA
+    # couleurs : genre de la souche (cible) en violet, puis les autres genres du plus proche au plus éloigné
+    order = list(gen_arr)
+    if q0 and q0 in res.get("queries", {}):
+        dist = res["queries"][q0]["dist"]
+        order = sorted(gen_arr, key=lambda g: (g != target, dist.get(g, 1e9)))
+    elif target in order:
+        order = [target] + [g for g in order if g != target]
+    col = {g: GENUS_COLORS[k % len(GENUS_COLORS)] for k, g in enumerate(order)}
+    qlab = (_strain_mathtext(q0) + " (novel)") if q0 else ""
+    fig = plt.figure(figsize=(21.6, 15.7))
+    gs = fig.add_gridspec(2, 4, height_ratios=[1, 1.72], hspace=0.30, wspace=0.30, left=0.035, right=0.995, top=0.975, bottom=0.12)
+
+    def clean(ax):
+        for sp_ in ("top", "right"):
+            ax.spines[sp_].set_visible(False)
+        ax.tick_params(labelsize=10)
+
+    # (A) PCA et (B) PCoA
     for k, (P, title, cc, xl, yl) in enumerate([
             (Pall.iloc[:, :2], "(A) PCA ordination", cent, f"PC1 ({100 * var[0]:.1f}%)", f"PC2 ({100 * var[1]:.1f}%)"),
             (Pco, "(B) PCoA ordination (Bray–Curtis)", pco_cent, f"PCoA1 ({100 * pco_var[0]:.1f}%)", f"PCoA2 ({100 * pco_var[1]:.1f}%)")]):
         ax = fig.add_subplot(gs[0, k])
+        ax.axhline(0, color="grey", lw=0.9, ls="--", zorder=0)
+        ax.axvline(0, color="grey", lw=0.9, ls="--", zorder=0)
         for g, v in gen_arr.items():
             pts = P.loc[v].values[:, :2]
             conf_ellipse(ax, pts, col[g])
-            ax.scatter(pts[:, 0], pts[:, 1], s=14, color=col[g], label=f"{g} (n={len(v)})", zorder=3)
+            ax.scatter(pts[:, 0], pts[:, 1], s=55, color=col[g], alpha=0.85, edgecolor="white", linewidth=0.6,
+                       label=f"{_it(g)} (n={len(v)})", zorder=3)
         if target in cc:
             c2 = np.asarray(cc[target])[:2]
-            ax.scatter(*c2, marker="X", s=140, color=col[target], edgecolor="black", zorder=4, label=f"{target} centroid")
+            ax.scatter(*c2, marker="X", s=420, color=col.get(target, "#6a3d9a"), edgecolor="black", linewidth=1.8, zorder=5,
+                       label=f"{_it(target)} centroid")
         for q in queries:
-            ax.scatter(*P.loc[q].values[:2], marker="*", s=260, color="black", zorder=5, label=f"{q} (query)")
-            if target in cc:
+            qp = P.loc[q].values[:2]
+            ax.scatter(*qp, marker="*", s=650, color="black", zorder=6, label=qlab if q == q0 else _strain_mathtext(q))
+            if target in cc and q == q0:
                 c2 = np.asarray(cc[target])[:2]
-                ax.plot([P.loc[q].values[0], c2[0]], [P.loc[q].values[1], c2[1]], "k--", lw=1)
-                dd = np.linalg.norm(P.loc[q].values[:2] - c2)
-                ax.annotate(f"D = {dd:.2f}", P.loc[q].values[:2], xytext=(8, -14), textcoords="offset points", fontsize=8,
-                            bbox=dict(boxstyle="round", fc="white", ec="black", lw=0.6))
-        ax.axhline(0, color="grey", lw=0.5, ls="--")
-        ax.axvline(0, color="grey", lw=0.5, ls="--")
-        for t in ax.get_legend_handles_labels()[1]:
-            pass
-        handles, labs = ax.get_legend_handles_labels()
-        ax.legend(handles, labs, fontsize=6.5, loc="best", frameon=True,
-                  prop={"style": "italic", "size": 6.5})
-        ax.set_title(title, fontsize=10, fontweight="bold", loc="left")
-        ax.set_xlabel(xl, fontsize=8)
-        ax.set_ylabel(yl, fontsize=8)
-        ax.tick_params(labelsize=7)
+                ax.plot([qp[0], c2[0]], [qp[1], c2[1]], "k--", lw=1.6, zorder=4)
+                dd = np.linalg.norm(qp - c2)
+                ax.annotate(f"D = {dd:.2f}", qp, xytext=(-18, -38), textcoords="offset points", fontsize=12, fontweight="bold",
+                            ha="center", bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#595959", lw=1.2), zorder=7,
+                            arrowprops=dict(arrowstyle="-", color="#595959", lw=0.8))
+        ax.legend(fontsize=9, loc="upper left", frameon=True, framealpha=0.9, markerscale=0.8, handletextpad=0.4, borderpad=0.4)
+        ax.set_title(title, fontsize=14, fontweight="bold", loc="left")
+        ax.set_xlabel(xl, fontsize=11)
+        ax.set_ylabel(yl, fontsize=11)
+        clean(ax)
     # (C) distances aux centroïdes
     ax = fig.add_subplot(gs[0, 2])
     if q0:
         R = res["queries"][q0]
         gs_ = R["nearest"][::-1]
-        ax.barh(range(len(gs_)), [R["dist"][g] for g in gs_], color=[col[g] for g in gs_], edgecolor="black")
-        for k, g in enumerate(gs_):
-            ax.text(R["dist"][g] + 0.1, k + 0.25, f"{R['dist'][g]:.2f}", fontsize=8, fontweight="bold")
-            m, s_ = R["within"][g]
-            ax.errorbar(m, k, xerr=s_, fmt="s", color="grey", ms=5, capsize=3, label="Within-group mean ± SD" if k == 0 else None)
-        bar0 = ax.patches[len(gs_) - 1]
-        bar0.set_edgecolor("#f2c200")
-        bar0.set_linewidth(3)
+        ax.barh(range(len(gs_)), [R["dist"][g] for g in gs_], height=0.8, color=[col[g] for g in gs_], edgecolor="black", linewidth=1.2)
+        for k2, g in enumerate(gs_):
+            ax.text(R["dist"][g] + 0.1, k2 + 0.3, f"{R['dist'][g]:.2f}", fontsize=11, fontweight="bold")
+            m_, s_ = R["within"][g]
+            ax.errorbar(m_, k2, xerr=s_, fmt="s", color="grey", ms=7, capsize=4, elinewidth=1.2,
+                        label="Within-group mean ± SD" if k2 == 0 else None, zorder=4)
+        near = ax.patches[len(gs_) - 1]
+        near.set_edgecolor("#ffd700")
+        near.set_linewidth(4)
         ax.set_yticks(range(len(gs_)))
-        ax.set_yticklabels(gs_, fontstyle="italic", fontsize=9)
-        ax.legend(fontsize=7, loc="lower right")
-    ax.set_xlabel(f"Euclidean distance (K={K}, {100 * res['cumK']:.0f}% var)", fontsize=8)
-    ax.set_title("(C) Distance to genus centroids", fontsize=10, fontweight="bold", loc="left")
-    ax.tick_params(labelsize=7)
+        ax.set_yticklabels(gs_, fontstyle="italic", fontsize=14)
+        ax.legend(fontsize=9.5, loc="lower right")
+        ax.set_xlim(0, max(max(R["dist"].values()), max(m + s for m, s in R["within"].values())) * 1.12)
+    ax.set_xlabel(f"Euclidean distance (K={K}, {100 * res['cumK']:.0f}% var)", fontsize=11)
+    ax.set_title("(C) Distance to genus centroids", fontsize=14, fontweight="bold", loc="left")
+    ax.tick_params(labelsize=10)
     # (D) stabilité selon K
     ax = fig.add_subplot(gs[0, 3])
+    ax.grid(True, color="#dfdfdf", lw=0.8)
+    ax.set_axisbelow(True)
     if q0:
         ks = list(range(2, Kmax + 1))
         for g in gen_arr:
-            ax.plot(ks, res["queries"][q0]["dk"][g], marker="o", ms=3, color=col[g], label=g)
-        ax.axvline(K, color="black", ls="--", lw=1, label=f"K={K} ({100 * res['cumK']:.0f}% var)")
-        ax.legend(fontsize=6.5, prop={"style": "italic", "size": 6.5})
-    ax.set_xlabel("Number of principal components (K)", fontsize=8)
-    ax.set_ylabel("Euclidean distance to centroid", fontsize=8)
-    ax.set_title("(D) Distance stability across K", fontsize=10, fontweight="bold", loc="left")
-    ax.tick_params(labelsize=7)
+            ax.plot(ks, res["queries"][q0]["dk"][g], marker="o", ms=4.5, lw=2.2, color=col[g], label=g)
+        ax.axvline(K, color="#404040", ls="--", lw=2.4, label=f"K={K} ({100 * res['cumK']:.0f}% var)")
+        h_, l_ = ax.get_legend_handles_labels()
+        lg = ax.legend(h_, l_, fontsize=10, loc="center right")
+        for t in lg.get_texts()[:len(gen_arr)]:
+            t.set_fontstyle("italic")
+    ax.set_xlabel("Number of Principal Components (K)", fontsize=11)
+    ax.set_ylabel("Euclidean Distance to Centroid", fontsize=11)
+    ax.set_title("(D) Distance stability across K", fontsize=14, fontweight="bold", loc="left")
+    clean(ax)
     # (E) Ward
     ax = fig.add_subplot(gs[1, :])
     labs = list(Pall.index)
-    dn = dendrogram(Zw, labels=labs, ax=ax, color_threshold=0, above_threshold_color="black", leaf_font_size=6.5,
-                    leaf_rotation=90)
-    for t in ax.get_xticklabels():
-        nm = t.get_text()
-        t.set_color("black" if nm in queries else col.get(genus_of.get(nm, ""), "black"))
-        t.set_fontstyle("italic")
+    dendrogram(Zw, labels=labs, ax=ax, color_threshold=0, above_threshold_color="#333333", leaf_font_size=8,
+               leaf_rotation=90)
+    for coll in ax.collections:
+        coll.set_linewidth(1.1)
+    leaf_names = [t.get_text() for t in ax.get_xticklabels()]
+    ax.set_xticklabels([(re.sub(r"T$", r"$^{\\mathrm{T}}$", nm) if nm in queries else _species_label_math(nm)) for nm in leaf_names])
+    for t, nm in zip(ax.get_xticklabels(), leaf_names):
         if nm in queries:
+            t.set_color(col.get(target, "black"))
             t.set_fontweight("bold")
-    ax.set_ylabel("Ward distance", fontsize=9)
-    ax.set_title(f"(E) Hierarchical clustering (Ward's method, K={K} PCs)", fontsize=10, fontweight="bold", loc="left")
-    for sp_ in ("top", "right"):
-        ax.spines[sp_].set_visible(False)
+            t.set_fontstyle("italic")
+            t.set_fontsize(11)
+        else:
+            t.set_color(col.get(genus_of.get(nm, ""), "black"))
+            t.set_fontsize(8)
+    ax.set_ylabel("Ward distance", fontsize=14)
+    ax.set_title(f"(E) Hierarchical clustering (Ward's method, K={K} PCs)", fontsize=14, fontweight="bold", loc="left")
+    ax.tick_params(axis="y", labelsize=10)
+    clean(ax)
+    ax.tick_params(axis="x", length=0)
     out = ctx.d["chemo"] / "Fig_chemotaxonomy.png"
     fig.savefig(out, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out))
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
     plt.close(fig)
-    # dot plot des marqueurs (Fig. S1)
-    chemo_dotplot(ctx, tS1, gen_arr, queries)
+
 
 
 CHEMO_GROUP_LABELS = {"Menaquinone, classical pathway": "MK, classical", "Menaquinone, futalosine pathway": "MK, futalosine"}
