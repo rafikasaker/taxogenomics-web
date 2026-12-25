@@ -99,6 +99,8 @@ def write_config(job, workdir):
         "study_type": o.get("study_type") or "auto",
         "journal": o.get("journal") or "IJSEM",
         "journal_custom": o.get("journal_custom") or None,
+        "user_accessions": {str(k): v for k, v in (o.get("user_accessions") or {}).items() if isinstance(v, dict)},
+        "user_accession_strains": [x for x in (o.get("user_accession_strains") or []) if isinstance(x, dict)],
         "model_articles_dir": o.get("_model_dir") or "",
         "structure_model": o.get("_structure_model") or "",
         "extra_lpsn_urls": [u for u in (o.get("extra_lpsn_urls") or []) if isinstance(u, str)],
