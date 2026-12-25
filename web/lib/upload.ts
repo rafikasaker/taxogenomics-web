@@ -1,5 +1,5 @@
 // Envoi direct navigateur -> stockage Supabase via une URL signée.
-export async function uploadFile(file: File, kind: "genome" | "tygs", onProgress?: (p: number) => void) {
+export async function uploadFile(file: File, kind: "genome" | "tygs" | "model", onProgress?: (p: number) => void) {
   const r = await fetch("/api/upload", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
