@@ -98,6 +98,8 @@ def write_config(job, workdir):
         "assembly_source": o.get("assembly_source") or "genbank",
         "study_type": o.get("study_type") or "auto",
         "journal": o.get("journal") or "IJSEM",
+        "model_articles_dir": o.get("_model_dir") or "",
+        "structure_model": o.get("_structure_model") or "",
         "extra_lpsn_urls": [u for u in (o.get("extra_lpsn_urls") or []) if isinstance(u, str)],
         "thresholds": {"ani_species": 95.0, "aai_species": 95.0, "dddh_species": 70.0,
                        "dddh_subspecies": 79.0, "rrna16s_species": 98.65},
@@ -304,6 +306,29 @@ def run_job(job):
     for g in job.get("user_genomes") or []:
         nm = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(g["name"])).name) or "genome.fasta"
         (work / "mes_genomes" / nm).write_bytes(storage_download(g["path"]))
+    # articles modèles de l'utilisateur : structure du manuscrit + contrôle de similarité
+    mdir = work / "modeles_articles"
+    mdir.mkdir()
+    chosen = None
+    if job.get("user_id"):
+        try:
+            rows = rest("GET", f"taxo_model_articles?user_id=eq.{job['user_id']}&select=id,file_path,title") or []
+        except Exception as e:
+            rows = []
+            print(f"  articles modèles indisponibles ({e.__class__.__name__})", flush=True)
+        want = (job.get("options") or {}).get("structure_model_id")
+        for m in rows:
+            try:
+                (mdir / f"{m['id']}.pdf").write_bytes(storage_download(m["file_path"]))
+                if m["id"] == want:
+                    chosen = f"{m['id']}.pdf"
+            except Exception:
+                print("  un article modèle n'a pas pu être téléchargé", flush=True)
+        if rows:
+            print(f"  {len(rows)} article(s) modèle(s)" + (" ; structure reprise de l'article choisi" if chosen else ""), flush=True)
+    job.setdefault("options", {})
+    job["options"]["_model_dir"] = str(mdir)
+    job["options"]["_structure_model"] = chosen or ""
     cfgf = write_config(job, work)
     slug = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job["lpsn_url"]).group(1)
     base = work / slug.replace("-", " ").capitalize().replace(" ", "_")
