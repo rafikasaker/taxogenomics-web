@@ -4011,7 +4011,7 @@ def methods_references(ctx, v, methods=None):
             ("Chemotaxonomy: pathways", "KEGG maps 00061, 01040, 00071, 00062, 00592, 00564, 00565, 00550, 00130", "online",
              "EC-number counts per pathway (strain × gene matrix)", "kegg", "chemotax"),
             ("Chemotaxonomy: PCA, distances, Ward", "NumPy / SciPy", f"{v.get('SciPy', '?')}",
-             f"z-scores on reference strains; K = components ≥{100 * float(ctx.cfg.get('chemotax_variance', 0.8)):.0f}% variance; Ward linkage", "pca", "chemotax"),
+             f"presence/absence of enzymes found in 5–95% of reference strains, z-scores on reference strains; K = components ≥{100 * float(ctx.cfg.get('chemotax_variance', 0.8)):.0f}% variance; Ward linkage", "pca", "chemotax"),
             ("Chemotaxonomy: PCoA", "SciPy", f"{v.get('SciPy', '?')}", "Bray–Curtis dissimilarities; negative eigenvalues discarded", "braycurtis", "chemotax"),
         ]
     out = []
@@ -6292,10 +6292,18 @@ def step_chemotax(ctx):
     ds.loc[ds["Pathway ID"].duplicated(), ["Pathway name", "Pathway ID"]] = ""
     ds.to_excel(ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", index=False)
     # ---- statistiques
-    X = M.T.astype(float)                       # souches x gènes
-    R = X.loc[refs_in]
-    keep = R.std(ddof=0) > 0
-    R, Xk = R.loc[:, keep], X.loc[:, keep]
+    X = M.T.astype(float)                       # souches x gènes (nombre de copies : sert à la PCoA de Bray–Curtis)
+    # PCA sur la présence/absence des enzymes, sans les enzymes quasi absentes (< 5 % des souches de référence)
+    # ni quasi universelles (> 95 %) : une enzyme présente chez une seule souche prenait, une fois standardisée,
+    # un poids énorme et faisait de cette souche un point isolé qui écrasait l'échelle de la figure.
+    XP = (X > 0).astype(float)
+    pmin, pmax = float(ctx.cfg.get("chemotax_min_prevalence", 0.05)), 1 - float(ctx.cfg.get("chemotax_min_prevalence", 0.05))
+    prev = XP.loc[refs_in].mean()
+    keep = (prev >= pmin) & (prev <= pmax) & (XP.loc[refs_in].std(ddof=0) > 0)
+    if keep.sum() < 5:  # trop peu d'enzymes variables : on garde toutes celles qui varient
+        keep = XP.loc[refs_in].std(ddof=0) > 0
+    R, Xk = XP.loc[refs_in, keep], XP.loc[:, keep]
+    n_pca_genes = int(keep.sum())
     mu, sd = R.mean(), R.std(ddof=0)
     Zr = ((R - mu) / sd).values
     U, Sv, Vt = np.linalg.svd(Zr - Zr.mean(0), full_matrices=False)
@@ -6322,7 +6330,7 @@ def step_chemotax(ctx):
     Pco = pd.DataFrame(pco[:, :2], index=X.index)
     pco_cent = {g: Pco.loc[v].values.mean(0) for g, v in gen_arr.items()}
     res = {"K": K, "cumK": float(cum[K - 1]), "pc1": float(var[0]), "pc2": float(var[1]),
-           "pco1": float(pco_var[0]), "pco2": float(pco_var[1]), "n_genes": int(len(keys)), "n_ref": len(refs_in),
+           "pco1": float(pco_var[0]), "pco2": float(pco_var[1]), "n_genes": int(len(keys)), "n_pca_genes": n_pca_genes, "n_ref": len(refs_in),
            "genera": {g: len(v) for g, v in gen_arr.items()}, "queries": {}}
     Kmax = min(len(var), K + 5)
     for q in queries:
@@ -6863,9 +6871,11 @@ def chemo_texts(ctx, res, tS1, queries, rb):
          f"01040, 00071, 00062 and 00592), polar lipids (00564 and 00565), peptidoglycan (00550) and respiratory quinones (00130) "
          f"{rb.cite('kegg')}, and were organised into a strain × gene matrix of {res['n_genes']} chemotaxonomic genes. Analyses were "
          f"run in Python {vers.get('Python', '?')} with NumPy {rb.cite('numpy')} and SciPy v{vers.get('SciPy', '?')} {rb.cite('scipy')}.",
-         f"Gene counts were z-score standardised with reference-strain statistics only, and "
-         f"{('strain ' + ql + ' was') if q0 else 'the query strains were'} projected into the reference space. Principal "
-         f"component analysis (PCA) {rb.cite('pca')} was run on the standardised reference matrix, and the number of components (K) "
+         f"For principal component analysis (PCA) {rb.cite('pca')}, genes were coded as present or absent, genes found in fewer "
+         f"than 5% or more than 95% of the reference strains were removed ({res.get('n_pca_genes', res['n_genes'])} genes kept), "
+         f"and the matrix was z-score standardised with reference-strain statistics only; "
+         f"{('strain ' + ql + ' was') if q0 else 'the query strains were'} projected into the reference space. PCA was run on "
+         f"the standardised reference matrix, and the number of components (K) "
          f"retained was the minimum explaining at least {pv:.0f}% of the cumulative variance. Euclidean distances to the genus "
          f"centroids were calculated in K-dimensional PCA space and for K = 2 to K + 5 components. Hierarchical clustering used "
          f"Ward's minimum variance method {rb.cite('ward1963', 'murtagh2014')} on the first K components.",
@@ -6903,7 +6913,7 @@ def chemo_texts(ctx, res, tS1, queries, rb):
     else:
         Rp.append(tbc("no annotation of the query strain was provided: add its BV-BRC annotation export"))
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
-         f"type strains of {len(res['genera'])} genera. (A) PCA ordination of standardised chemotaxonomic gene counts; ellipses, "
+         f"type strains of {len(res['genera'])} genera. (A) PCA ordination of the standardised presence/absence of chemotaxonomic genes; ellipses, "
          f"95% confidence ellipses per genus; PC1 and PC2 explain {100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of the "
          f"variance. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
          f"{100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the variance. (C) Euclidean distance to the genus centroids in "
