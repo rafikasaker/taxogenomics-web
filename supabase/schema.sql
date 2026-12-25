@@ -22,10 +22,13 @@ create table if not exists public.taxo_analyses (
   started_at timestamptz,
   finished_at timestamptz,
   heartbeat_at timestamptz,
-  run_url text
+  run_url text,
+  user_id uuid references auth.users(id) on delete set null,   -- propriétaire de l'analyse
+  user_email text
 );
 
 create index if not exists taxo_analyses_status_idx on public.taxo_analyses (status, created_at);
+create index if not exists taxo_analyses_user_idx on public.taxo_analyses (user_id, created_at desc);
 
 alter table public.taxo_analyses enable row level security;
 
