@@ -477,6 +477,7 @@ def summarise_report(rep):
         "species_ncbi": binom,
         "strain": strain,
         "type_label": rep.get("type_material", {}).get("type_label", ""),
+        "refseq_category": ai.get("refseq_category", ""),
         "level": ai.get("assembly_level", ""),
         "atypical": "yes" if (ai.get("atypical", {}) or {}).get("is_atypical") else "",
         "size_bp": st.get("total_sequence_length", ""),
@@ -493,15 +494,43 @@ def summarise_report(rep):
     }
 
 
+def _qual(c):
+    """Score de qualité CheckM (complétude − 5 × contamination, Parks et al. 2015) ; None si NCBI ne le donne pas."""
+    try:
+        cm, ct = float(c.get("checkm_completeness") or "nan"), float(c.get("checkm_contamination") or 0)
+        return None if cm != cm else cm - 5 * ct
+    except Exception:
+        return None
+
+
 def pick_best(cands):
+    """Choix du génome d'une souche type (tous les candidats sont du matériel type, filtre NCBI) :
+    1) le « reference genome » NCBI s'il s'agit bien de la souche type ;
+    2) sinon l'assemblage de souche type de meilleure qualité : non atypique, CheckM ≥95 % / ≤5 %, score
+       complétude − 5 × contamination, puis niveau d'assemblage, N50 et nombre de contigs."""
+    def is_type(c):
+        return str(c.get("type_label", "")).startswith("TYPE_MATERIAL") and "SYN" not in str(c.get("type_label", ""))
+
     def key(c):
+        q = _qual(c)
         try:
-            cm = float(c["checkm_completeness"] or 0)
+            cm, ct = float(c.get("checkm_completeness") or 0), float(c.get("checkm_contamination") or 0)
         except Exception:
-            cm = 0
-        return (c["atypical"] != "yes", c["type_label"] == "TYPE_MATERIAL", LEVEL_RANK.get(c["level"], 0),
-                cm >= 95, int(c["n50"] or 0), c["assembly"].startswith("GCA"))
-    return sorted(cands, key=key, reverse=True)[0]
+            cm, ct = 0, 0
+        ref = str(c.get("refseq_category", "")).lower() == "reference genome" and is_type(c) and c.get("atypical") != "yes"
+        try:
+            ncont = -int(c.get("contigs") or 10 ** 6)
+        except Exception:
+            ncont = -10 ** 6
+        return (ref, c.get("atypical") != "yes", is_type(c), cm >= 95 and ct <= 5, round(q) if q is not None else -1e9,
+                LEVEL_RANK.get(c.get("level"), 0), int(c.get("n50") or 0), ncont, str(c.get("assembly", "")).startswith("GCA"))
+    best = dict(sorted(cands, key=key, reverse=True)[0])
+    k = key(best)
+    q = _qual(best)
+    best["selection"] = ("NCBI reference genome (type strain)" if k[0] else
+                         "best-quality type-strain assembly" + (f" (CheckM score {q:.1f})" if q is not None else "")
+                         + (f"; {len(cands)} candidates" if len(cands) > 1 else ""))
+    return best
 
 
 def prefer_source(ctx, b):
@@ -831,6 +860,8 @@ def step_genomes(ctx):
             missing.append(s["species"])
             continue
         b = prefer_source(ctx, pick_best(cands))
+        if len(cands) > 1:
+            log.info(f"  {s['species']} : {b['assembly']} retenu parmi {len(cands)} assemblages ({b.get('selection', '')})")
         b.update({"species": s["species"], "authority": s["authority"], "year": s["year"],
                   "acc_16S": s["acc_16S"], "lpsn_type_strains": s["type_strains"], "role": "ingroup"})
         rows.append(b)
@@ -2949,6 +2980,26 @@ def emended_amendments(D, sen, jun):
 
 
 def journal_cfg(ctx):
+    jc = ctx.cfg.get("journal_custom")
+    if (str(ctx.cfg.get("journal", "")).upper() in ("OTHER", "AUTRE") or jc) and isinstance(jc, dict) and str(jc.get("name", "")).strip():
+        name = str(jc["name"]).strip()
+        cite = "authoryear" if str(jc.get("cite", "")).lower().startswith("author") else "numbered"
+        try:
+            amax = int(jc.get("abstract_max") or 250)
+        except Exception:
+            amax = 250
+        try:
+            kmax = int(jc.get("keywords_max") or 6)
+        except Exception:
+            kmax = 6
+        url = str(jc.get("url") or "").strip() or "[instructions to authors: check the journal website]"
+        return dict(name=name, short=re.sub(r"[^A-Za-z]", "", name)[:20] or "Journal", cite=cite,
+                    reflist="ijsem" if cite == "numbered" else "springer", abstract_max=amax, keywords_max=kmax, url=url,
+                    notes=[f"Abstract ≤{amax} words; up to {kmax} keywords (as entered).",
+                           "References " + ("numbered in order of citation." if cite == "numbered" else
+                                            "cited by name and year; list alphabetical."),
+                           "Journal not in the built-in list: check the instructions to authors (section order, reference "
+                           "format, figure files, declarations) before submission."])
     k = re.sub(r"[^A-Z]", "", str(ctx.cfg.get("journal", "IJSEM")).upper())
     alias = {"IJSEM": "IJSEM", "CURRENTMICROBIOLOGY": "CURRMICROBIOL", "CURRMICROBIOL": "CURRMICROBIOL",
              "ARCHIVESOFMICROBIOLOGY": "ARCHMICROBIOL", "ARCHMICROBIOL": "ARCHMICROBIOL", "ANTONIEVANLEEUWENHOEK": "ANTONIE",
@@ -4458,6 +4509,43 @@ def model_structure(pdf):
     return {"file": Path(pdf).name, "headings": found, "upper": bool(main) and all(f["upper"] for f in main)}
 
 
+def merge_model_structures(mss):
+    """Plusieurs articles modèles : pour chaque section, la forme du titre la plus fréquente ; majuscules si la majorité
+    des modèles les emploie. L'ordre suit le premier modèle, complété par les sections des autres."""
+    from collections import Counter
+    mss = [m for m in mss if m]
+    if not mss:
+        return None
+    if len(mss) == 1:
+        return mss[0]
+    order, forms = [], {}
+    for m in mss:
+        for h in m["headings"]:
+            if h["key"] not in forms:
+                order.append(h["key"])
+                forms[h["key"]] = []
+            forms[h["key"]].append(h)
+    # results_discussion contre results/discussion séparés : la majorité décide
+    n_rd = sum(1 for m in mss if any(h["key"] == "results_discussion" for h in m["headings"]))
+    n_rs = sum(1 for m in mss if any(h["key"] == "results" for h in m["headings"]))
+    drop = {"results", "discussion"} if n_rd >= n_rs else {"results_discussion"}
+    heads = []
+    for k in order:
+        if k in drop:
+            continue
+        hs = forms[k]
+        if k != "description" and len(hs) * 2 < len(mss) and k not in ("introduction", "methods", "results",
+                                                                      "results_discussion", "discussion", "references"):
+            continue  # section présente dans une minorité de modèles
+        up = sum(h["upper"] for h in hs) * 2 > len(hs)
+        best_ = Counter(h["text"].lower() for h in hs).most_common(1)[0][0]
+        orig = next((h["text"] for h in hs if h["text"].lower() == best_ and not h["upper"]), None) or best_
+        txt = orig.upper() if up else orig[0].upper() + orig[1:]
+        heads.append({"key": k, "text": txt, "upper": up})
+    up_all = sum(m["upper"] for m in mss) * 2 > len(mss)
+    return {"file": ", ".join(m["file"] for m in mss), "headings": heads, "upper": up_all}
+
+
 def _case_like(text, upper):
     return text.upper() if upper else text
 
@@ -5492,20 +5580,25 @@ def step_article(ctx):
 
     # =========================================================== ARTICLE MODÈLE (structure)
     mdir = Path(str(cfg.get("model_articles_dir", "modeles_articles") or "modeles_articles")).expanduser()
-    smodel = str(cfg.get("structure_model", "") or "").strip()
+    smodels = [x.strip() for x in str(cfg.get("structure_model", "") or "").split(",") if x.strip()]
     ms_note = "Structure: default IJSEM model (MS_H202)."
-    if smodel:
-        mp_ = mdir / smodel if not Path(smodel).is_absolute() else Path(smodel)
-        if mp_.exists():
-            MS = model_structure(mp_)
-            if MS:
-                chg = apply_model_structure(doc, MS, S, cfg)
-                ms_note = (f"Structure taken from the model article {MS['file']}: "
-                           + " | ".join(h["text"] for h in MS["headings"]) + "\nRenamed headings:\n  "
-                           + "\n  ".join(chg or ["(none)"]))
-                log.info(f"[Modèle] Titres de sections repris de {MS['file']} ({len(chg)} titre(s) adapté(s))")
-        else:
-            log.warning(f"[Modèle] Article modèle introuvable : {mp_}")
+    if smodels:
+        found_ = []
+        for sm_ in smodels:
+            mp_ = mdir / sm_ if not Path(sm_).is_absolute() else Path(sm_)
+            if mp_.exists():
+                ms1 = model_structure(mp_)
+                if ms1:
+                    found_.append(ms1)
+            else:
+                log.warning(f"[Modèle] Article modèle introuvable : {mp_}")
+        MS = merge_model_structures(found_)
+        if MS:
+            chg = apply_model_structure(doc, MS, S, cfg)
+            ms_note = (f"Structure taken from {len(found_)} model article(s): {', '.join(m['file'] for m in found_)}\n"
+                       "Headings used (most frequent form): " + " | ".join(h["text"] for h in MS["headings"])
+                       + "\nRenamed headings:\n  " + "\n  ".join(chg or ["(none)"]))
+            log.info(f"[Modèle] Titres de sections repris de {len(found_)} article(s) modèle(s) ({len(chg)} titre(s) adapté(s))")
     (ctx.p("article", "Model_structure.txt")).write_text(ms_note + "\n")
 
     # =========================================================== NUMÉROTATION (ordre de citation)
