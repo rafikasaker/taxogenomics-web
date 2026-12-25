@@ -15,8 +15,8 @@ export default function ModelsPage() {
   const [models, setModels] = useState<Model[]>([]);
   const [setup, setSetup] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [file, setFile] = useState<File | null>(null);
-  const [title, setTitle] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [done, setDone] = useState(0);
   const [kind, setKind] = useState("any");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -34,27 +34,31 @@ export default function ModelsPage() {
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
-    if (!file) return;
+    if (!files.length) return;
     setBusy(true);
     setErr("");
-    try {
-      const up = await uploadFile(file, "model", setProgress);
-      const r = await fetch("/api/models", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: up.path, name: up.name, size: up.size, title: title.trim() || file.name.replace(/\.pdf$/i, ""), kind }),
-      });
-      if (!r.ok) throw new Error((await r.json()).error ?? "Ajout impossible");
-      setFile(null);
-      setTitle("");
-      setKind("any");
-      setProgress(0);
-      await load();
-    } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : String(e2));
-    } finally {
-      setBusy(false);
+    setDone(0);
+    const failed: string[] = [];
+    for (const f of files) {
+      try {
+        setProgress(0);
+        const up = await uploadFile(f, "model", setProgress);
+        const r = await fetch("/api/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: up.path, name: up.name, size: up.size, title: f.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " "), kind }),
+        });
+        if (!r.ok) throw new Error((await r.json()).error ?? "Ajout impossible");
+      } catch (e2) {
+        failed.push(`${f.name} (${e2 instanceof Error ? e2.message : String(e2)})`);
+      }
+      setDone((d) => d + 1);
     }
+    if (failed.length) setErr("Non ajouté(s) : " + failed.join(" ; "));
+    setFiles([]);
+    setProgress(0);
+    setBusy(false);
+    await load();
   }
 
   async function patch(id: string, body: Partial<Model>) {
@@ -73,10 +77,10 @@ export default function ModelsPage() {
       <div>
         <h1 className="font-serif text-3xl font-semibold text-slate-900">Articles modèles</h1>
         <p className="mt-2 max-w-3xl text-sm text-slate-600">
-          Déposez ici les articles (PDF) qui vous servent de modèle de rédaction. Lors d&apos;une nouvelle analyse, vous choisissez
-          l&apos;un d&apos;eux : le manuscrit reprend <b>ses titres de sections et leur présentation</b> (par exemple « METHODS »,
-          « Taxonomic conclusions », « Funding information »). Tous vos articles modèles servent aussi au <b>contrôle de similarité</b> :
-          le manuscrit généré est comparé à eux, et les passages trop proches sont signalés. Ces articles ne sont visibles que par vous.
+          Déposez ici les articles (PDF) qui vous servent de modèle de rédaction. Vous pouvez en ajouter plusieurs à la fois.
+          Lors d&apos;une nouvelle analyse, vous cochez ceux à utiliser : le manuscrit reprend <b>les titres de sections et leur
+          présentation</b> les plus fréquents dans ces articles (par exemple « METHODS », « Taxonomic conclusions », « Funding
+          information »), et il est comparé à chacun d&apos;eux (<b>contrôle de similarité</b>) pour signaler les phrases trop proches. Ces articles ne sont visibles que par vous.
         </p>
       </div>
 
@@ -89,22 +93,21 @@ export default function ModelsPage() {
 
       <form onSubmit={add} className="card grid gap-4 p-6 sm:grid-cols-2">
         <div className="sm:col-span-2">
-          <label className="label">Article (PDF)</label>
-          <input type="file" accept=".pdf,application/pdf" className="input" disabled={busy}
-            onChange={(e) => { const f = e.target.files?.[0] ?? null; setFile(f); if (f && !title) setTitle(f.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ")); }} />
+          <label className="label">Articles (PDF) — un ou plusieurs</label>
+          <input type="file" multiple accept=".pdf,application/pdf" className="input" disabled={busy}
+            onChange={(e) => setFiles(Array.from(e.target.files ?? []).filter((f) => /\.pdf$/i.test(f.name)))} />
+          {files.length > 0 && <p className="hint mt-1">{files.length} fichier(s) sélectionné(s). Le titre affiché reprend le nom du fichier ; vous pourrez le modifier dans la liste.</p>}
         </div>
         <div>
-          <label className="label">Titre affiché</label>
-          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="ex. Arthrobacter — IJSEM 2026 (reclassification)" />
-        </div>
-        <div>
-          <label className="label">Type d&apos;étude</label>
+          <label className="label">Type d&apos;étude (pour tous les fichiers ajoutés)</label>
           <select className="input" value={kind} onChange={(e) => setKind(e.target.value)}>
             {KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
         </div>
         <div className="flex items-center gap-3 sm:col-span-2">
-          <button className="btn-primary" disabled={!file || busy || setup}>{busy ? "Envoi…" : "Ajouter cet article"}</button>
+          <button className="btn-primary" disabled={!files.length || busy || setup}>
+            {busy ? `Envoi ${Math.min(done + 1, files.length)}/${files.length}…` : files.length > 1 ? `Ajouter ces ${files.length} articles` : "Ajouter"}
+          </button>
           {busy && progress > 0 && (
             <span className="w-40 overflow-hidden rounded-full bg-slate-100"><span className="block h-1.5 bg-teal-600" style={{ width: `${Math.round(progress * 100)}%` }} /></span>
           )}
