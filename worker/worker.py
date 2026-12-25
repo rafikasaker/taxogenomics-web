@@ -98,6 +98,7 @@ def write_config(job, workdir):
         "assembly_source": o.get("assembly_source") or "genbank",
         "study_type": o.get("study_type") or "auto",
         "journal": o.get("journal") or "IJSEM",
+        "journal_custom": o.get("journal_custom") or None,
         "model_articles_dir": o.get("_model_dir") or "",
         "structure_model": o.get("_structure_model") or "",
         "extra_lpsn_urls": [u for u in (o.get("extra_lpsn_urls") or []) if isinstance(u, str)],
@@ -316,16 +317,20 @@ def run_job(job):
         except Exception as e:
             rows = []
             print(f"  articles modèles indisponibles ({e.__class__.__name__})", flush=True)
-        want = (job.get("options") or {}).get("structure_model_id")
+        o_ = job.get("options") or {}
+        want = list(o_.get("model_ids") or ([o_["structure_model_id"]] if o_.get("structure_model_id") else []))
+        got = []
         for m in rows:
+            if want and m["id"] not in want:
+                continue
             try:
                 (mdir / f"{m['id']}.pdf").write_bytes(storage_download(m["file_path"]))
-                if m["id"] == want:
-                    chosen = f"{m['id']}.pdf"
+                got.append(m["id"])
             except Exception:
                 print("  un article modèle n'a pas pu être téléchargé", flush=True)
-        if rows:
-            print(f"  {len(rows)} article(s) modèle(s)" + (" ; structure reprise de l'article choisi" if chosen else ""), flush=True)
+        chosen = ",".join(f"{i}.pdf" for i in want if i in got) or None
+        if got:
+            print(f"  {len(got)} article(s) modèle(s) utilisé(s) pour la rédaction", flush=True)
     job.setdefault("options", {})
     job["options"]["_model_dir"] = str(mdir)
     job["options"]["_structure_model"] = chosen or ""
