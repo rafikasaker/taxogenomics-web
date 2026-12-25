@@ -5,6 +5,7 @@ import StatusBadge from "@/components/StatusBadge";
 import { STEPS, parseLpsn, type Analysis, type FileRef } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
 import EvidencePanel, { QcSummary } from "@/components/Evidence";
+import ExplainModal, { ExplainButton, type Explanation } from "@/components/Explain";
 
 const fileUrl = (f: FileRef, dl = false) => `/api/file?path=${encodeURIComponent(f.path)}${dl ? "&dl=1" : ""}`;
 
@@ -100,6 +101,8 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
   const [tygsUrl, setTygsUrl] = useState("");
   const [tygsBusy, setTygsBusy] = useState(false);
   const [msg, setMsg] = useState("");
+  const [expl, setExpl] = useState<Record<string, Explanation>>({});
+  const [open, setOpen] = useState<Explanation | null>(null);
   const live = ["queued", "running", "tygs_queued"].includes(a.status);
 
   useEffect(() => {
@@ -115,9 +118,15 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
   const files = a.results?.files ?? [];
   const figs = files.filter((f) => (f.folder === "06_Figures" || f.folder === "09_Chemotaxonomy") && f.name.endsWith(".png"))
     .sort((x, y) => x.name.localeCompare(y.name));
+  const explFile = files.find((f) => f.folder === "06_Figures" && f.name === "Explanations.json");
+  useEffect(() => {
+    if (!explFile) return;
+    fetch(fileUrl(explFile), { cache: "no-store" }).then((r) => (r.ok ? r.json() : {})).then(setExpl).catch(() => {});
+  }, [explFile?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   const manuscript = files.find((f) => f.folder === "08_Article_IJSEM" && /^Manuscri/.test(f.name) && f.name.endsWith(".docx"));
   const pick = (folder: string, re: RegExp) => files.find((f) => f.folder === folder && re.test(f.name));
   const docs: [string, string, FileRef | undefined][] = [
+    ["Guide de lecture (Word)", "Pour chaque figure : ce qu'elle montre, comment elle est calculée, comment la lire et ce qu'elle dit pour cette analyse", pick("06_Figures", /^Guide_de_lecture\.docx$/)],
     ["Manuscrit (Word)", "Article complet en anglais, adapté à la revue choisie ; figures et tableaux numérotés dans l'ordre de citation ; passages jaunes à compléter", manuscript],
     ["Matériel supplémentaire (Word)", "Figures S, tableaux S (dont Table S1 : 16S déposé / génome) et légendes des datasets, au format du modèle", pick("08_Article_IJSEM", /^Supplementary_material\.docx$/)],
     ["Méthodologie et références (Word)", "Chaque analyse : logiciel, version, paramètres, date, référence", pick("08_Article_IJSEM", /^Methodology.*\.docx$/)],
@@ -296,6 +305,9 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
               )}
               {figs.find((f) => f.name.startsWith("Fig2")) && (
                 <div className="card p-4">
+                  {expl["Fig2_Heatmap_ANI_AAI"] && (
+                    <div className="mb-2 flex justify-end"><ExplainButton onClick={() => setOpen(expl["Fig2_Heatmap_ANI_AAI"])} /></div>
+                  )}
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={fileUrl(figs.find((f) => f.name.startsWith("Fig2"))!)} alt="Heatmap ANI/AAI" className="mx-auto max-h-[720px]" />
                 </div>
@@ -314,7 +326,8 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
                   <figure key={f.path} className="card overflow-hidden">
                     <figcaption className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
                       <span className="font-semibold">{FIG_TITLES[key] ?? key}</span>
-                      <span className="flex gap-2 text-xs">
+                      <span className="flex flex-wrap items-center gap-2 text-xs">
+                        {expl[key] && <ExplainButton onClick={() => setOpen(expl[key])} />}
                         <a className="btn-ghost px-2.5 py-1.5 text-xs" href={fileUrl(f, true)}>PNG</a>
                         {pdf && <a className="btn-ghost px-2.5 py-1.5 text-xs" href={fileUrl(pdf, true)}>PDF</a>}
                         {svg && <a className="btn-ghost px-2.5 py-1.5 text-xs" href={fileUrl(svg, true)} title="Modifiable dans Inkscape">SVG (Inkscape)</a>}
@@ -421,6 +434,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
           <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap font-mono text-xs text-slate-600">{a.log.split("\n").slice(-60).join("\n")}</pre>
         </details>
       )}
+      <ExplainModal e={open} onClose={() => setOpen(null)} />
     </div>
   );
 }
