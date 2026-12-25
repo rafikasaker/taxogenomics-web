@@ -18,6 +18,9 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      # Facultatif : compte gratuit de l'API officielle LPSN (https://api.lpsn.dsmz.de/login)
+      LPSN_API_USER: ${{ secrets.LPSN_API_USER }}
+      LPSN_API_PASSWORD: ${{ secrets.LPSN_API_PASSWORD }}
     steps:
       - name: Analyse en attente ?
         id: check
