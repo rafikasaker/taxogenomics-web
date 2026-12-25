@@ -37,8 +37,15 @@ export default function NewAnalysis() {
   const [coreHmm, setCoreHmm] = useState("bac120");
   const [coreTrim, setCoreTrim] = useState("strict");
   const [chemoRows, setChemoRows] = useState<{ genus: string; n: string }[]>([{ genus: "", n: "" }]);
-  const chemoGenera = chemoRows.filter((r) => r.genus.trim())
+  const [chemoAuto, setChemoAuto] = useState(false);
+  const [chemoAutoN, setChemoAutoN] = useState("20");
+  const [refAnnots, setRefAnnots] = useState<{ species: string; file: File }[]>([]);
+  const [newRefSp, setNewRefSp] = useState("");
+  const manualGenera = chemoRows.filter((r) => r.genus.trim())
     .map((r) => `${r.genus.trim()}${/^\d+$/.test(r.n.trim()) && Number(r.n) > 0 ? ` (n=${Number(r.n)})` : ""}`).join(", ");
+  const chemoGenera = chemoAuto
+    ? `auto (n=${/^\d+$/.test(chemoAutoN) && Number(chemoAutoN) > 0 ? Number(chemoAutoN) : 20})${manualGenera ? ", " + manualGenera : ""}`
+    : manualGenera;
   const [aniTool, setAniTool] = useState("fastani");
   const [pocpN, setPocpN] = useState(5);
   const [studyType, setStudyType] = useState("auto");
@@ -75,7 +82,11 @@ export default function NewAnalysis() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!parsed) return;
+    const ownCount = genomes.filter((g) => g.role === "strain").length + accStrains.length;
+    if (!parsed && (url.trim() || ownCount === 0)) {
+      setErr(url.trim() ? "Ce lien LPSN n'est pas reconnu." : "Indiquez un lien LPSN, ou ajoutez au moins un de vos génomes (le genre sera alors déduit automatiquement).");
+      return;
+    }
     if (journal === "OTHER" && !jName.trim()) {
       setErr("Indiquez le nom de la revue (choix « Autre revue »).");
       return;
@@ -85,6 +96,11 @@ export default function NewAnalysis() {
     try {
       const uploaded = [];
       if (genomes.filter((g) => g.role === "outgroup").length > 1) throw new Error("Un seul groupe externe (outgroup) possible.");
+      for (const ra of refAnnots) {
+        const ext = (ra.file.name.match(/\.(tsv|csv|txt|xlsx|xls|gff|gff3)$/i)?.[1] ?? "tsv").toLowerCase();
+        const up = await uploadFile(ra.file, "genome", () => {});
+        uploaded.push({ ...up, name: `REFANNOT__${ra.species.trim().replace(/[^A-Za-z0-9]+/g, "_")}.${ext}` });
+      }
       for (let i = 0; i < genomes.length; i++) {
         const g = genomes[i];
         const base = stem(g.file.name);
@@ -162,7 +178,7 @@ export default function NewAnalysis() {
     <form onSubmit={submit} className="mx-auto max-w-3xl space-y-6">
       <div>
         <h1 className="font-serif text-3xl font-semibold text-slate-900">Nouvelle analyse</h1>
-        <p className="mt-1 text-slate-500">Seul le lien LPSN est obligatoire. Le reste est facultatif.</p>
+        <p className="mt-1 text-slate-500">Indiquez un lien LPSN, ou seulement vos génomes : le genre est alors déduit automatiquement. Le reste est facultatif.</p>
       </div>
 
       <section className="card p-6">
@@ -170,10 +186,14 @@ export default function NewAnalysis() {
           <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-700 text-sm font-bold text-white">1</span>
           <h2 className="text-lg font-semibold">Le rang taxonomique à étudier</h2>
         </div>
-        <label className="label mt-5" htmlFor="url">Lien LPSN</label>
+        <label className="label mt-5" htmlFor="url">Lien LPSN <span className="font-normal text-slate-400">(facultatif si vous ajoutez vos génomes)</span></label>
         <input id="url" className="input font-mono" placeholder="https://lpsn.dsmz.de/genus/deinococcus"
           value={url} onChange={(e) => setUrl(e.target.value)} />
         {url && !parsed && <p className="mt-2 text-sm text-rose-600">Ce n&apos;est pas un lien LPSN de genre, famille ou espèce.</p>}
+        {!url.trim() && (
+          <p className="mt-2 text-sm text-slate-500">Sans lien, le genre est déduit de vos génomes : nom du fichier (ex. « Actinopolyspora_sp_H148.fasta »),
+            organisme NCBI des souches déposées, sinon comparaison de leur 16S aux souches types (BLAST). Le genre retenu est indiqué dans le journal.</p>
+        )}
         {parsed && (
           <div className="mt-3 rounded-xl bg-teal-50 px-4 py-3 text-sm text-teal-900 ring-1 ring-teal-200">
             <b>{parsed.rank}</b> <i>{parsed.name}</i> —{" "}
@@ -525,6 +545,39 @@ export default function NewAnalysis() {
               ))}
               <button type="button" className="text-sm font-medium text-teal-700 hover:underline" onClick={() => setChemoRows((l) => [...l, { genus: "", n: "" }])}>+ Ajouter un genre</button>
             </div>
+            <label className="mt-3 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={chemoAuto} onChange={(e) => setChemoAuto(e.target.checked)} />
+              <span>
+                <b>Détecter automatiquement les genres voisins les plus proches</b> (16S de votre souche comparée aux souches types, BLAST) :
+                les 4 genres les plus proches sont ajoutés, avec au plus{" "}
+                <input type="number" min={2} max={200} className="input inline-block w-20 py-1" value={chemoAutoN} onChange={(e) => setChemoAutoN(e.target.value)} disabled={!chemoAuto} />{" "}
+                espèces chacun. Les genres saisis ci-dessus s&apos;y ajoutent.
+              </span>
+            </label>
+            <div className="mt-4 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+              <div className="text-sm font-medium text-slate-700">Annotations de souches de référence absentes de BV-BRC</div>
+              <p className="hint mt-0.5">Pour une souche type dont le génome n&apos;est pas annoté dans BV-BRC : nom de l&apos;espèce + fichier d&apos;annotation
+                (export BV-BRC, RAST, Prokka ou Bakta : TSV, CSV ou Excel avec les numéros EC). Elle est ajoutée à son genre dans la chimiotaxonomie.</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input className="input min-w-56 flex-1" placeholder="Espèce, ex. Lentzea albida" value={newRefSp} onChange={(e) => setNewRefSp(e.target.value)} />
+                <label className={`btn-secondary cursor-pointer ${/^[A-Z][a-z]+ [a-z]/.test(newRefSp.trim()) ? "" : "pointer-events-none opacity-50"}`}>
+                  Choisir le fichier…
+                  <input type="file" className="hidden" accept=".tsv,.csv,.txt,.xlsx,.xls,.gff,.gff3"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) { setRefAnnots((l) => [...l, { species: newRefSp.trim(), file: f }]); setNewRefSp(""); } e.target.value = ""; }} />
+                </label>
+              </div>
+              {refAnnots.length > 0 && (
+                <ul className="mt-2 divide-y divide-slate-200 text-sm">
+                  {refAnnots.map((r, i) => (
+                    <li key={i} className="flex items-center gap-3 py-1.5">
+                      <i className="flex-1">{r.species}</i>
+                      <span className="text-xs text-slate-500">{r.file.name}</span>
+                      {!busy && <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setRefAnnots((l) => l.filter((_, j) => j !== i))}>✕</button>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <p className="hint mt-1">n = nombre maximal d&apos;espèces (souches types) du genre à inclure ; vide = toutes celles qui ont un génome annoté (40 au plus). Si le genre en a plus, on garde les génomes de meilleure qualité (CheckM). Vous pouvez aussi indiquer ici le genre de votre souche pour limiter son nombre d&apos;espèces.</p>
             <p className="hint mt-1">Le genre étudié est ajouté automatiquement. Pour vos souches, joignez leur annotation BV-BRC (bouton « + Annotation BV-BRC »). Laisser vide pour ne pas faire cette analyse.</p>
           </div>
@@ -534,7 +587,7 @@ export default function NewAnalysis() {
       {err && <p className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 ring-1 ring-rose-200">{err}</p>}
       <div className="flex items-center justify-between gap-4">
         <p className="text-xs text-slate-500">Le calcul démarre en général dans les 10 à 20 minutes, puis dure de 30 min à quelques heures.</p>
-        <button className="btn-primary px-6 py-3 text-base" disabled={!parsed || busy}>
+        <button className="btn-primary px-6 py-3 text-base" disabled={busy || (!parsed && (url.trim() !== "" || genomes.filter((g) => g.role === "strain").length + accStrains.length === 0))}>
           {busy ? "Envoi en cours…" : "Lancer l'analyse"}
         </button>
       </div>
