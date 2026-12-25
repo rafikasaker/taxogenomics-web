@@ -355,8 +355,13 @@ class LpsnApi:
     def _token(self):
         if self.tok and time.time() < self.exp - 60:
             return self.tok
-        r = requests.post(self.TOKEN_URL, data={"grant_type": "password", "client_id": "api.lpsn.public",
-                                                "username": self.user, "password": self.pw}, timeout=60)
+        r = None
+        for realm in ("dsmz", "DSMZ"):  # le client officiel écrit « dsmz », le site de connexion « DSMZ »
+            r = requests.post(self.TOKEN_URL.replace("/realms/dsmz/", f"/realms/{realm}/"),
+                              data={"grant_type": "password", "client_id": "api.lpsn.public",
+                                    "username": self.user, "password": self.pw}, timeout=60)
+            if r.status_code != 404:
+                break
         r.raise_for_status()
         js = r.json()
         self.tok, self.exp = js["access_token"], time.time() + int(js.get("expires_in", 300))
@@ -2871,13 +2876,15 @@ def read_tygs_tables(ctx, gt):
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = [" ".join(str(x) for x in c if "Unnamed" not in str(x)) for c in df.columns]
         cols = [str(c) for c in df.columns]
-        c_d4 = [c for c in cols if "dDDH" in c and "d4" in c]
-        c_ci = [c for c in cols if ("C.I." in c or "CI" in c) and "d4" in c]
-        c_q = [c for c in cols if "query" in c.lower()]
-        c_s = [c for c in cols if "subject" in c.lower() or "reference" in c.lower()]
+        low = {c: c.lower().replace("_", " ") for c in cols}
+        is_d4 = lambda c: ("d4" in low[c] or "formula 2" in low[c] or "formula2" in low[c])
+        c_d4 = [c for c in cols if "ddh" in low[c] and is_d4(c) and not any(k in low[c] for k in ("c.i", " ci", "confidence"))]
+        c_ci = [c for c in cols if any(k in low[c] for k in ("c.i", "ci ", " ci", "confidence")) and is_d4(c)]
+        c_q = [c for c in cols if "query" in low[c]]
+        c_s = [c for c in cols if any(k in low[c] for k in ("subject", "reference", "type strain"))]
         if not (c_d4 and c_q and c_s):
             continue
-        c_gc = [c for c in cols if "G+C" in c]
+        c_gc = [c for c in cols if "G+C" in c or "gc" in low[c].replace("+", "")]
         for _, r in df.iterrows():
             a, b = match_strain(r[c_q[0]], gt), match_strain(r[c_s[0]], gt)
             if not a or not b or a == b:
