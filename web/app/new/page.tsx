@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { parseLpsn } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
@@ -42,6 +42,11 @@ export default function NewAnalysis() {
   const [outgroupUrl, setOutgroupUrl] = useState("");
   const [asmSource, setAsmSource] = useState("genbank");
   const [extraUrls, setExtraUrls] = useState("");
+  const [models, setModels] = useState<{ id: string; title: string; kind: string }[]>([]);
+  const [modelId, setModelId] = useState("");
+  useEffect(() => {
+    fetch("/api/models", { cache: "no-store" }).then((r) => r.json()).then((j) => setModels(j.models ?? [])).catch(() => {});
+  }, []);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const parsed = useMemo(() => parseLpsn(url), [url]);
@@ -115,6 +120,7 @@ export default function NewAnalysis() {
             chemotax_genera: chemoGenera || undefined,
             ani_tool: aniTool, pocp_n: pocpN,
             study_type: studyType, journal, outgroup: outgroupUrl.trim() || "auto", assembly_source: asmSource,
+            structure_model_id: modelId || undefined,
             extra_lpsn_urls: extraUrls.split(/\s+/).map((s) => s.trim()).filter((s) => /lpsn\.dsmz\.de\/(genus|family|species|order|class)\//.test(s)),
           },
         }),
@@ -197,6 +203,19 @@ export default function NewAnalysis() {
               <option value="BIOLOGIA">Biologia (auteur–année)</option>
             </select>
             <p className="hint mt-1">Style des citations et de la bibliographie, limites du résumé, rappels des instructions aux auteurs.</p>
+          </div>
+          <div>
+            <label className="label">Modèle de rédaction</label>
+            <select className="input" value={modelId} onChange={(e) => setModelId(e.target.value)}>
+              <option value="">Structure IJSEM par défaut</option>
+              {models
+                .filter((m) => m.kind === "any" || studyType === "auto" || m.kind === studyType)
+                .map((m) => <option key={m.id} value={m.id}>{m.title}</option>)}
+            </select>
+            <p className="hint mt-1">
+              Titres et présentation des sections repris de cet article. Gérez vos modèles dans l&apos;onglet{" "}
+              <a href="/models" className="text-teal-700 underline">Articles modèles</a>.
+            </p>
           </div>
           <div>
             <label className="label">Groupe externe (outgroup)</label>
