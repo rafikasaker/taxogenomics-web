@@ -744,6 +744,74 @@ def fasta_stats(f):
     return {"size_bp": tot, "gc": round(100 * gc / max(gc + at, 1), 2), "contigs": len(lens), "n50": n50}
 
 
+ACC_GENOME_RE = re.compile(r"^GC[AF]_\d{9}(\.\d+)?$")
+ACC_NUC_RE = re.compile(r"^[A-Z]{1,6}_?\d{5,12}(\.\d+)?$")
+
+
+def _acc_clean(x, kind):
+    x = re.sub(r"\s+", "", str(x or "")).upper()
+    if not x:
+        return ""
+    ok = ACC_GENOME_RE.match(x) if kind == "genome" else ACC_NUC_RE.match(x)
+    if not ok:
+        log.warning(f"[Mes génomes] numéro d'accession {kind} non reconnu, ignoré : {x}")
+        return ""
+    return x
+
+
+def user_accessions(ctx):
+    """{nom de fichier en minuscules : {"acc_16S", "acc_genome"}} : numéros GenBank indiqués pour vos souches."""
+    out = {}
+    for fn, v in (ctx.cfg.get("user_accessions") or {}).items():
+        if isinstance(v, dict):
+            out[re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(fn)).name).lower()] = {"acc_16S": _acc_clean(v.get("acc_16S"), "16S"),
+                                               "acc_genome": _acc_clean(v.get("assembly") or v.get("acc_genome"), "genome")}
+    for st in ctx.cfg.get("user_accession_strains") or []:
+        if isinstance(st, dict) and str(st.get("name", "")).strip():
+            fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
+            out[fn.lower()] = {"acc_16S": _acc_clean(st.get("acc_16S"), "16S"),
+                               "acc_genome": _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")}
+    return out
+
+
+def fetch_user_accession_strains(ctx):
+    """Souches indiquées seulement par leurs numéros d'accession : téléchargement du génome (NCBI) dans mes_genomes/,
+    et du 16S déposé (en guise de « 16S Sanger ») quand aucune séquence Sanger n'a été fournie."""
+    d = user_genome_dir(ctx)
+    meta = user_accessions(ctx)
+    for st in ctx.cfg.get("user_accession_strains") or []:
+        if not (isinstance(st, dict) and str(st.get("name", "")).strip()):
+            continue
+        fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
+        acc = meta.get(fn.lower(), {}).get("acc_genome")
+        out = d / fn
+        if acc and not (out.exists() and out.stat().st_size > 1000):
+            log.info(f"[Mes génomes] {st['name']} : téléchargement du génome {acc} (NCBI)")
+            if not download_assembly(ctx, acc, out):
+                log.warning(f"[Mes génomes] {acc} : génome introuvable sur NCBI — vérifiez le numéro")
+        elif not acc:
+            log.warning(f"[Mes génomes] {st['name']} : aucun numéro de génome (GCA_/GCF_) valide — souche ignorée")
+    for f in user_genome_files(ctx):
+        if is_user_outgroup(f):
+            continue
+        a16 = meta.get(f.name.lower(), {}).get("acc_16S")
+        stem = re.sub(r"\.(fasta|fa|fna|fas)(\.gz)?$", "", f.name, flags=re.I)
+        s16 = d / f"{stem}_16S.fasta"
+        has_sanger = s16.exists() or any(x.is_file() and is_sanger_file(x) and x.name.lower().startswith(stem.lower() + "_16s")
+                                         for x in d.iterdir())
+        if a16 and not has_sanger:
+            seqs = efetch_fasta(ctx, [a16])
+            rec = next(iter(seqs.values()), None) if seqs else None
+            sq = str(rec.seq) if rec is not None and hasattr(rec, "seq") else (str(rec) if rec else "")
+            if 1000 <= len(sq) <= 3000:
+                s16.write_text(f">{a16} 16S rRNA gene (GenBank)\n{sq}\n")
+                log.info(f"[Mes génomes] {stem} : 16S déposé {a16} ({len(sq)} pb) utilisé pour les arbres 16S")
+            elif sq:
+                log.warning(f"[Mes génomes] {a16} : {len(sq)} pb, ce n'est pas une séquence 16S seule — 16S extrait du génome")
+            else:
+                log.warning(f"[Mes génomes] {a16} : séquence introuvable sur NCBI — vérifiez le numéro")
+
+
 def add_user_genomes(ctx):
     """Ajoute au jeu de données les génomes déposés par l'utilisateur dans mes_genomes/."""
     files = user_genome_files(ctx)
@@ -790,8 +858,10 @@ def add_user_genomes(ctx):
         else:
             shutil.copy(f, out)
         st = fasta_stats(out)
+        ua = user_accessions(ctx).get(f.name.lower(), {})
         rows.append({"assembly": f"(local genome: {f.name})", "species": name, "strain": "", "role": "user", "local": "oui",
-                     "year": "9999", "authority": "", "acc_16S": "", "id": gid, "label": name,
+                     "year": "9999", "authority": "", "acc_16S": ua.get("acc_16S", ""), "acc_genome": ua.get("acc_genome", ""),
+                     "id": gid, "label": name,
                      "level": "", **{k: str(v) for k, v in st.items()}})
         log.info(f"[Mes génomes] {name} ({st['contigs']} contigs, {st['size_bp'] / 1e6:.2f} Mb, G+C {st['gc']} %)")
     if rows:
@@ -1859,6 +1929,9 @@ def italic_label(species, strain="", extra="", use_math=True):
 
 
 def accession_genome(r):
+    ag = str(r.get("acc_genome", "") or "")
+    if re.match(r"^GC[AF]_\d+", ag):
+        return ag
     a = str(r.get("assembly", ""))
     if re.match(r"^GC[AF]_\d+", a):
         return a
@@ -3277,8 +3350,8 @@ def table1_rows(ctx, D, order):
             seq = rrna_seq(ctx, i)
             size = st.get("size_bp", r.get("size_bp", ""))
             gc = st.get("gc", r.get("gc", ""))
-            acc16, len16 = "pending", (str(len(seq)) if seq is not None else "n.d.")
-            asm, level = "pending", "Contig"
+            acc16, len16 = (str(r.get("acc_16S", "") or "") or "pending"), (str(len(seq)) if seq is not None else "n.d.")
+            asm, level = (str(r.get("acc_genome", "") or "") or "pending"), "Contig"
             genes = "n.d."
             Q = qc_load(ctx).get(i) or {}
             comp = fnum(Q.get("completeness"), 2) if Q.get("completeness") is not None else "n.d."
@@ -5601,6 +5674,32 @@ def step_article(ctx):
             log.info(f"[Modèle] Titres de sections repris de {len(found_)} article(s) modèle(s) ({len(chg)} titre(s) adapté(s))")
     (ctx.p("article", "Model_structure.txt")).write_text(ms_note + "\n")
 
+    # =========================================================== NUMÉROS D'ACCESSION DE VOTRE SOUCHE
+    if f0 is not None and g.loc[f0, "role"] == "user":
+        rep_ = {}
+        a16_ = str(g.loc[f0].get("acc_16S", "") or "") if "acc_16S" in g.columns else ""
+        ag_ = str(g.loc[f0].get("acc_genome", "") or "") if "acc_genome" in g.columns else ""
+        if a16_:
+            rep_[tbc("16S accession")] = a16_
+        if ag_:
+            rep_[tbc("genome accession")] = ag_
+        if rep_:
+            for par_ in _doc_paragraphs_all(doc):
+                if any(k_ in par_.text for k_ in rep_):
+                    txt_ = par_.text
+                    for k_, v_ in rep_.items():
+                        txt_ = txt_.replace(k_, v_)
+                    done_ = False
+                    for r_ in par_.runs:
+                        if any(k_ in r_.text for k_ in rep_):
+                            for k_, v_ in rep_.items():
+                                r_.text = r_.text.replace(k_, v_)
+                    if any(k_ in par_.text for k_ in rep_) and par_.runs:  # texte coupé entre deux runs
+                        for r_ in par_.runs[1:]:
+                            r_.text = ""
+                        par_.runs[0].text = txt_
+            log.info(f"[Article] Numéros d'accession de la souche {fstrain} insérés : " + ", ".join(rep_.values()))
+
     # =========================================================== NUMÉROTATION (ordre de citation)
     NUMS = apply_numbering(doc)
     abs_words, inside_ = 0, False
@@ -7132,6 +7231,10 @@ def main():
         force = set(STEPS)
     if a.steps != "all" and ({"tables", "article"} & set(steps)) and "figures" not in steps:
         steps = [x for x in STEPS if x in set(steps) | {"figures"}]
+    try:
+        fetch_user_accession_strains(ctx)
+    except Exception as e:
+        log.warning(f"[Mes génomes] numéros d'accession : {e}")
     sigf = ctx.p("infos", ".signature_mes_genomes")
     sig = user_signature(ctx)
     if sig != (sigf.read_text() if sigf.exists() else ""):
