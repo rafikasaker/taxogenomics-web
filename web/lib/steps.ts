@@ -1,13 +1,16 @@
 export const STEPS: { key: string; label: string; detail: string }[] = [
   { key: "lpsn", label: "LPSN", detail: "Espèces, souches types, 16S et publications" },
   { key: "genomes", label: "Génomes", detail: "Téléchargement NCBI (souches types)" },
+  { key: "qc", label: "Qualité", detail: "Complétude, contamination, doublons" },
   { key: "rrna16s", label: "16S rRNA", detail: "Séquences déposées et extraites des génomes" },
   { key: "articles", label: "Articles", detail: "Descriptions d'espèces (sp. nov.) et PDF libres" },
-  { key: "ani", label: "ANI / AAI", detail: "FastANI, FastAAI, heatmap, paires candidates" },
+  { key: "ani", label: "ANI / AAI", detail: "FastANI ou skani, FastAAI, heatmap" },
+  { key: "pocp", label: "POCPu", detail: "Rang du genre (protéines conservées)" },
   { key: "trees16s", label: "Arbres 16S", detail: "ML, NJ et MP, 1000 bootstraps" },
   { key: "coretree", label: "Core génome", detail: "EasyCGTree (programme au choix)" },
   { key: "chemotax", label: "Chimiotaxonomie", detail: "Voies KEGG (BV-BRC), PCA, Ward" },
   { key: "tygs", label: "TYGS", detail: "dDDH et arbre GBDP" },
+  { key: "coherence", label: "Cohérence", detail: "Matrice des preuves et conflits" },
   { key: "figures", label: "Figures", detail: "PNG, PDF et SVG (Inkscape)" },
   { key: "tables", label: "Tableaux", detail: "Tables 1–4 au format IJSEM" },
   { key: "article", label: "Manuscrit", detail: "Manuscrit IJSEM + méthodologie (.docx)" },
@@ -48,6 +51,8 @@ export type Analysis = {
     n_pdf?: number;
     tygs_links?: string[];
     tygs_ok?: boolean;
+    coherence?: Coherence[];
+    qc?: QcRow[];
   } | null;
   tygs_url: string | null;
   started_at: string | null;
@@ -61,3 +66,13 @@ export function parseLpsn(url: string) {
   const name = m[2].replace(/-/g, " ");
   return { rank, kind: m[1].toLowerCase(), name: name.charAt(0).toUpperCase() + name.slice(1) };
 }
+
+export type Evidence = { key: string; indicator: string; value: number | null; shown: string; threshold: string; species: string; genus: string; note: string };
+export type Coherence = {
+  id: string; label: string; closest: string; closest_label: string; evidence: Evidence[];
+  verdict: { code: string; text: string; agree: number; total: number; pending: string[]; conflicts: string[]; notes: string[] };
+};
+export type QcRow = {
+  id: string; label: string; role: string; size_bp: number; gc: number; contigs: number; n50: number;
+  completeness: number | null; contamination: number | null; qc_method: string; status: string; issues: string; warnings: string;
+};
