@@ -87,7 +87,7 @@ def claim():
 def write_config(job, workdir):
     o = job.get("options") or {}
     cfg = {
-        "lpsn_url": job["lpsn_url"],
+        "lpsn_url": (job.get("lpsn_url") or "").strip() or "auto",
         "email": o.get("email") or "taxogenomics.pipeline@gmail.com",
         "output_root": str(workdir),
         "threads": int(o.get("threads") or os.cpu_count() or 4),
@@ -337,8 +337,8 @@ def run_job(job):
     job["options"]["_model_dir"] = str(mdir)
     job["options"]["_structure_model"] = chosen or ""
     cfgf = write_config(job, work)
-    slug = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job["lpsn_url"]).group(1)
-    base = work / slug.replace("-", " ").capitalize().replace(" ", "_")
+    m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job.get("lpsn_url") or "")
+    base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_") if m_ else None  # sans lien : connu après le calcul
     steps = "all"
     if mode == "tygs":
         state = storage_download(f"results/{aid}/state.zip")
@@ -386,6 +386,18 @@ def run_job(job):
     if state["step"] and rc == 0 and state["step"] not in done:
         done.append(state["step"])
     update(aid, log="\n".join(log_lines[-400:]), steps_done=done, step="upload")
+    if base is None:  # pas de lien LPSN : genre déduit des génomes par le pipeline
+        rf = work / "RESOLVED_LPSN.txt"
+        url = rf.read_text().strip() if rf.exists() else ""
+        m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", url)
+        if not m_:
+            update(aid, status="error", error="Genre impossible à déduire de vos génomes : indiquez un lien LPSN.")
+            return
+        base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_")
+        try:
+            update(aid, lpsn_url=url)  # les étapes suivantes (TYGS) repartent de ce lien
+        except Exception:
+            pass
     if not base.exists():
         update(aid, status="error", error="Le pipeline n'a produit aucun dossier de résultats (lien LPSN invalide ?)")
         return
