@@ -12,6 +12,7 @@ dependencies:
   - rapidnj
   - mpboot
   - fastani=1.34
+  - skani
   - prodigal
   - hmmer
   - diamond

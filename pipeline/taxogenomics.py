@@ -34,6 +34,7 @@ import argparse
 import csv
 import datetime as dt
 import gzip
+import hashlib
 import html as htmlmod
 import io
 import json
@@ -44,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 import warnings
@@ -82,8 +84,8 @@ EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 EASYCGTREE_GIT = "https://github.com/zdf1987/EasyCGTree4"
 
-STEPS = ["lpsn", "genomes", "rrna16s", "articles", "ani", "trees16s",
-         "coretree", "chemotax", "tygs", "figures", "tables", "article"]
+STEPS = ["lpsn", "genomes", "qc", "rrna16s", "articles", "ani", "pocp", "trees16s",
+         "coretree", "chemotax", "tygs", "coherence", "figures", "tables", "article"]
 
 DIRS = {
     "infos": "00_Infos",
@@ -96,6 +98,7 @@ DIRS = {
     "tab": "07_Tableaux",
     "article": "08_Article_IJSEM",
     "chemo": "09_Chemotaxonomy",
+    "qc": "10_Quality_and_Consistency",
 }
 
 log = logging.getLogger("taxo")
@@ -332,30 +335,44 @@ def lpsn_species_record(ctx, slug):
     }
 
 
+def extra_lpsn_urls(ctx):
+    x = ctx.cfg.get("extra_lpsn_urls") or []
+    if isinstance(x, str):
+        x = re.split(r"[\s,;]+", x)
+    return [u.strip().rstrip("/") for u in x if re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/", u or "")]
+
+
 def step_lpsn(ctx):
-    log.info(f"[LPSN] Lecture de {ctx.url}")
-    page = http_get(ctx, ctx.url).text
     focal = list(ctx.cfg.get("focal_species") or [])
     genus_pages = {}
-    if ctx.rank == "genus":
-        genus_pages[ctx.slug] = page
-    elif ctx.rank == "species":
-        g = ctx.slug.split("-")[0]
-        genus_pages[g] = http_get(ctx, f"{LPSN}/genus/{g}").text
-        rec = lpsn_species_record(ctx, ctx.slug)
-        if rec["species"] and rec["species"] not in focal:
-            focal.insert(0, rec["species"])
-    else:  # famille / ordre / classe : descendre jusqu'aux genres
-        todo = [(ctx.rank, ctx.slug, page)]
-        while todo:
-            k, s, pg = todo.pop()
-            for row in lpsn_child_table(pg):
-                if "correct name" not in row["taxonomic_status"]:
-                    continue
-                if row["kind"] == "genus":
-                    genus_pages[row["slug"]] = http_get(ctx, f"{LPSN}/genus/{row['slug']}").text
-                elif row["kind"] in ("family", "order"):
-                    todo.append((row["kind"], row["slug"], http_get(ctx, f"{LPSN}/{row['kind']}/{row['slug']}").text))
+    urls = [ctx.url] + [u for u in extra_lpsn_urls(ctx) if u != ctx.url]
+    for url in urls:
+        m = re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/([^/?#]+)", url)
+        rank, slug = m.group(1), m.group(2)
+        log.info(f"[LPSN] Lecture de {url}")
+        page = http_get(ctx, url).text
+        if rank == "genus":
+            genus_pages[slug] = page
+        elif rank == "species":
+            g = slug.split("-")[0]
+            if g not in genus_pages:
+                genus_pages[g] = http_get(ctx, f"{LPSN}/genus/{g}").text
+            rec = lpsn_species_record(ctx, slug)
+            if rec["species"] and rec["species"] not in focal:
+                focal.append(rec["species"])
+        else:  # famille / ordre / classe : descendre jusqu'aux genres
+            todo = [(rank, slug, page)]
+            while todo:
+                k, s, pg = todo.pop()
+                for row in lpsn_child_table(pg):
+                    if "correct name" not in row["taxonomic_status"]:
+                        continue
+                    if row["kind"] == "genus" and row["slug"] not in genus_pages:
+                        genus_pages[row["slug"]] = http_get(ctx, f"{LPSN}/genus/{row['slug']}").text
+                    elif row["kind"] in ("family", "order"):
+                        todo.append((row["kind"], row["slug"], http_get(ctx, f"{LPSN}/{row['kind']}/{row['slug']}").text))
+    if len(urls) > 1:
+        log.info(f"[LPSN] {len(urls)} liens LPSN combinés : {len(genus_pages)} genre(s), {len(focal)} espèce(s) focale(s)")
     # infos du (des) genre(s)
     ginfo = []
     for g, pg in genus_pages.items():
@@ -391,9 +408,13 @@ def step_lpsn(ctx):
         if not children:
             children = [{"slug": s, "taxonomic_status": "", "nomenclatural_status": ""} for s in lpsn_child_links(pg, "species")]
         log.info(f"[LPSN] {g.capitalize()} : {len(children)} espèces listées")
+        focal_l = {f.lower() for f in focal}
         for i, ch in enumerate(children, 1):
             st = ch.get("taxonomic_status", "")
-            if not ctx.cfg.get("include_lpsn_synonyms") and st and "correct name" not in st:
+            is_focal = ch["slug"].replace("-", " ").lower() in focal_l
+            if is_focal and st and "correct name" not in st:
+                log.info(f"[LPSN] {ch['slug']} : {st} selon le LPSN, gardée car espèce focale")
+            if not is_focal and not ctx.cfg.get("include_lpsn_synonyms") and st and "correct name" not in st:
                 continue
             if "not validly" in ch.get("nomenclatural_status", "") and not ctx.cfg.get("include_not_valid", False):
                 continue
@@ -483,6 +504,49 @@ def pick_best(cands):
     return sorted(cands, key=key, reverse=True)[0]
 
 
+def prefer_source(ctx, b):
+    """assembly_source : genbank (GCA, défaut) | refseq (GCF si l'assemblage existe dans RefSeq)."""
+    src = str(ctx.cfg.get("assembly_source", "genbank")).lower()
+    b = dict(b)
+    acc, pair = str(b.get("assembly", "")), str(b.get("paired", ""))
+    if src == "refseq" and acc.startswith("GCA") and pair.startswith("GCF"):
+        b["assembly"], b["paired"] = pair, acc
+    elif src == "genbank" and acc.startswith("GCF") and pair.startswith("GCA"):
+        b["assembly"], b["paired"] = pair, acc
+    return b
+
+
+ENDOSYMBIONT_GENERA = {"buchnera", "wigglesworthia", "blochmannia", "baumannia", "sodalis", "carsonella", "tremblaya",
+                       "sulcia", "hodgkinia", "portiera", "riesia", "moranella", "zinderia", "nasuia"}
+
+
+def outgroup_from_lpsn(ctx, ref):
+    """Groupe externe indiqué par l'utilisatrice : lien LPSN d'une espèce ou d'un genre (espèce type), ou nom latin."""
+    ref = str(ref).strip()
+    m = re.search(r"lpsn\.dsmz\.de/(species|genus)/([a-z0-9\-]+)", ref, re.I)
+    if m and m.group(1).lower() == "genus":
+        gp = http_get(ctx, f"{LPSN}/genus/{m.group(2).lower()}").text
+        ts = re.search(r'Type species:</b>\s*<a href="/species/([a-z0-9\-]+)"', gp)
+        if not ts:
+            log.warning(f"[Outgroup] espèce type introuvable pour {ref}")
+            return None
+        slug = ts.group(1)
+    elif m:
+        slug = m.group(2).lower()
+    else:
+        slug = re.sub(r"\s+", "-", ref.lower())
+    rec = lpsn_species_record(ctx, slug)
+    reps = [summarise_report(r) for r in ncbi_type_reports(ctx, rec["species"])]
+    reps = [r for r in reps if r["species_ncbi"] == rec["species"]]
+    if not reps:
+        log.warning(f"[Outgroup] {rec.get('species', ref)} : aucun génome de souche type sur NCBI")
+        return None
+    b = prefer_source(ctx, pick_best(reps))
+    log.info(f"[Outgroup] choisi par l'utilisatrice : {rec['species']} {b['strain']} ({b['assembly']})")
+    return {"name": rec["species"], "strain": b["strain"], "assembly": b["assembly"],
+            "accession_16S": rec["acc_16S"], "authority": rec["authority"]}
+
+
 def download_assembly(ctx, acc, out_fasta):
     if out_fasta.exists() and out_fasta.stat().st_size > 1000:
         return True
@@ -502,10 +566,17 @@ def download_assembly(ctx, acc, out_fasta):
     return True
 
 
-def choose_outgroup(ctx, sp):
+def choose_outgroup(ctx, sp, ref_sizes=None):
     og = ctx.cfg.get("outgroup", "auto")
     if isinstance(og, dict) and og.get("assembly"):
         return og
+    if isinstance(og, str) and og.strip() and og.strip().lower() != "auto":
+        got = outgroup_from_lpsn(ctx, og)
+        if got:
+            return got
+        log.warning("[Outgroup] lien fourni inutilisable : choix automatique")
+    med = float(np.median(ref_sizes)) if ref_sizes else None
+    found = []
     gi = pd.read_csv(ctx.p("infos", "genres_LPSN.tsv"), sep="\t", dtype=str).fillna("")
     genera = set(gi["genus"])
     for _, g in gi.iterrows():
@@ -524,7 +595,12 @@ def choose_outgroup(ctx, sp):
                 for f in fams[:3]:
                     fp = http_get(ctx, f"{LPSN}/family/{f['slug']}").text
                     cands += [r for r in lpsn_child_table(fp) if r["kind"] == "genus" and "correct name" in r["taxonomic_status"]]
-        for c in cands[:8]:
+        # pas d'endosymbiote ni de génome réduit (ex. Buchnera, ~0,6 Mb) : mauvais enracinement
+        cands = [c for c in cands if c["slug"].lower() not in ENDOSYMBIONT_GENERA
+                 and not c["slug"].lower().startswith("candidatus")]
+        for c in cands[:12]:
+            if len(found) >= 4:
+                break
             gp = http_get(ctx, f"{LPSN}/genus/{c['slug']}").text
             ts = re.search(r'Type species:</b>\s*<a href="/species/([a-z0-9\-]+)"', gp)
             if not ts:
@@ -533,10 +609,20 @@ def choose_outgroup(ctx, sp):
             reps = [summarise_report(r) for r in ncbi_type_reports(ctx, rec["species"])]
             reps = [r for r in reps if r["species_ncbi"] == rec["species"]]
             if reps:
-                b = pick_best(reps)
-                log.info(f"[Outgroup] {rec['species']} {b['strain']} ({b['assembly']})")
-                return {"name": rec["species"], "strain": b["strain"], "assembly": b["assembly"],
-                        "accession_16S": rec["acc_16S"], "authority": rec["authority"]}
+                b = prefer_source(ctx, pick_best(reps))
+                try:
+                    size = float(b["size_bp"] or 0)
+                except Exception:
+                    size = 0
+                if med and size and size < 0.5 * med:
+                    log.info(f"[Outgroup] {rec['species']} écarté (génome réduit : {size / 1e6:.2f} Mb)")
+                    continue
+                found.append((abs(size - med) / med if (med and size) else 1, rec, b))
+        if found:
+            _, rec, b = sorted(found, key=lambda x: x[0])[0]
+            log.info(f"[Outgroup] {rec['species']} {b['strain']} ({b['assembly']}) — taille de génome la plus proche du genre étudié")
+            return {"name": rec["species"], "strain": b["strain"], "assembly": b["assembly"],
+                    "accession_16S": rec["acc_16S"], "authority": rec["authority"]}
         break
     log.warning("[Outgroup] aucun groupe externe trouvé automatiquement : indiquez-le dans config.yaml")
     return None
@@ -744,8 +830,7 @@ def step_genomes(ctx):
         if not cands:
             missing.append(s["species"])
             continue
-        b = pick_best(cands)
-        b = dict(b)
+        b = prefer_source(ctx, pick_best(cands))
         b.update({"species": s["species"], "authority": s["authority"], "year": s["year"],
                   "acc_16S": s["acc_16S"], "lpsn_type_strains": s["type_strains"], "role": "ingroup"})
         rows.append(b)
@@ -753,7 +838,13 @@ def step_genomes(ctx):
     if user_outgroup_files(ctx):
         log.info("[Outgroup] Groupe externe fourni dans mes_genomes : pas de recherche automatique")
     else:
-        og = choose_outgroup(ctx, sp)
+        sizes = []
+        for r_ in rows:
+            try:
+                sizes.append(float(r_.get("size_bp") or 0))
+            except Exception:
+                pass
+        og = choose_outgroup(ctx, sp, [s_ for s_ in sizes if s_ > 0])
     if og:
         rows.append({"assembly": og["assembly"], "species": og["name"], "strain": og.get("strain", ""),
                      "authority": og.get("authority", ""), "acc_16S": og.get("accession_16S", ""),
@@ -810,6 +901,71 @@ def efetch_fasta(ctx, accs):
     return out
 
 
+
+def search_16S_deposit(ctx, species, strains):
+    """Cherche dans NCBI Nucleotide la 16S obtenue par PCR et déposée pour une souche (par ses codes de souche)."""
+    codes = [s.strip() for s in re.split(r"[;,=]", " ; ".join(x for x in strains if x)) if len(s.strip()) >= 3]
+    norm = lambda s: re.sub(r"[^A-Za-z0-9]", "", s).upper()
+    codes_n = {norm(c) for c in codes if norm(c)}
+    if not codes_n:
+        return None
+    params = {"db": "nuccore", "term": f'"{species}"[Organism] AND 16S[Title] AND 1000:2000[SLEN]',
+              "retmax": 40, "retmode": "json", "email": ctx.email, "tool": "taxogenomics"}
+    if ctx.api_key:
+        params["api_key"] = ctx.api_key
+    try:
+        ids = http_get(ctx, f"{EUTILS}/esearch.fcgi", params=params).json()["esearchresult"]["idlist"]
+        if not ids:
+            return None
+        time.sleep(0.4)
+        sm = http_get(ctx, f"{EUTILS}/esummary.fcgi", params={"db": "nuccore", "id": ",".join(ids), "retmode": "json",
+                                                                 "email": ctx.email, "tool": "taxogenomics",
+                                                                 **({"api_key": ctx.api_key} if ctx.api_key else {})}).json()
+        res = sm.get("result", {})
+        hits = []
+        for i in res.get("uids", []):
+            d = res[i]
+            title = d.get("title", "")
+            tn = norm(title)
+            if any(c in tn for c in codes_n) and "genome" not in title.lower() and "complete sequence" not in title.lower():
+                hits.append((int(d.get("slen", 0)), d.get("accessionversion", "").split(".")[0], title))
+        if hits:  # dépôt GenBank d'origine de préférence à sa copie RefSeq (NR_)
+            hits.sort(key=lambda h: (not h[1].startswith("NR_"), h[0]), reverse=True)
+            return hits[0][1], hits[0][2]
+    except Exception as e:
+        log.debug(f"[16S] recherche NCBI {species} : {e}")
+    return None
+
+
+def complete_16S_accessions(ctx):
+    """Pour les souches types (et groupes externes) sans numéro 16S dans LPSN : recherche NCBI Nucleotide par code de souche."""
+    gf = ctx.p("infos", "genomes_selectionnes.tsv")
+    if not gf.exists():
+        return
+    gt = pd.read_csv(gf, sep="\t", dtype=str).fillna("")
+    sp = ctx.species_table()
+    ts = dict(zip(sp["species"], sp["type_strains"])) if "type_strains" in sp.columns else {}
+    found = []
+    for i, r in gt.iterrows():
+        if r.get("role") == "user" or str(r.get("acc_16S", "")).strip():
+            continue
+        hit = search_16S_deposit(ctx, r["species"], [r.get("strain", ""), r.get("lpsn_type_strains", ""), ts.get(r["species"], "")])
+        if hit:
+            gt.at[i, "acc_16S"] = hit[0]
+            found.append((r["species"], hit[0], hit[1]))
+            log.info(f"[16S] {r['species']} : dépôt 16S trouvé par le code de souche -> {hit[0]} ({hit[1][:80]})")
+        time.sleep(0.4)
+    if found:
+        gt.to_csv(gf, sep="\t", index=False)
+        js = ctx.p("infos", "jeu_analyse.tsv")
+        if js.exists():
+            ja = pd.read_csv(js, sep="\t", dtype=str).fillna("")
+            m = {s: a for s, a, _ in found}
+            ja["acc_16S"] = [m.get(s, a) if not a else a for s, a in zip(ja["species"], ja["acc_16S"])]
+            ja.to_csv(js, sep="\t", index=False)
+        pd.DataFrame(found, columns=["species", "accession", "title"]).to_csv(
+            ctx.p("rrna", "16S_deposits_found_by_strain_code.tsv"), sep="\t", index=False)
+
 def pair_identity(a, b):
     """Identité (%) sur les positions où les deux séquences sont présentes (alignement global)."""
     al = PairwiseAligner()
@@ -830,6 +986,126 @@ def pair_identity(a, b):
     return 100.0 * (len(cols) - diff) / len(cols), len(cols), diff
 
 
+
+def muscle_pair_identity(ctx, a, b, wd):
+    """Identité entre deux séquences alignées avec MUSCLE v5, sur la zone commune (« mutual core span »)."""
+    if not which("muscle"):
+        return pair_identity(a, b)
+    wd.mkdir(exist_ok=True)
+    h = hashlib.md5((str(a) + "|" + str(b)).encode()).hexdigest()[:16]
+    fi, fo = wd / f"{h}.fa", wd / f"{h}.afa"
+    if not fo.exists():
+        fi.write_text(f">a\n{a}\n>b\n{b}\n")
+        run(["muscle", "-align", fi, "-output", fo], log_file=wd / "muscle.log", check=False)
+    try:
+        al = {r.id: str(r.seq).upper() for r in SeqIO.parse(fo, "fasta")}
+        s1, s2 = al["a"], al["b"]
+    except Exception:
+        return pair_identity(a, b)
+    both = [i for i, (x, y) in enumerate(zip(s1, s2)) if x != "-" and y != "-"]
+    if not both:
+        return float("nan"), 0, 0
+    cols = list(zip(s1[both[0]:both[-1] + 1], s2[both[0]:both[-1] + 1]))
+    # zone commune : les blocs de gaps longs (≥3 colonnes : segment non séquencé ou absent) sont exclus,
+    # les indels courts (1–2 pb) comptent comme différences ; une base ambiguë compatible (IUPAC) n'est pas une différence
+    gap = [("-" in c) for c in cols]
+    keep = [True] * len(cols)
+    k = 0
+    while k < len(cols):
+        if gap[k]:
+            e = k
+            while e < len(cols) and gap[e]:
+                e += 1
+            if e - k >= 3:
+                for j in range(k, e):
+                    keep[j] = False
+            k = e
+        else:
+            k += 1
+    IU = {"R": "AG", "Y": "CT", "S": "CG", "W": "AT", "K": "GT", "M": "AC", "B": "CGT", "D": "AGT", "H": "ACT", "V": "ACG",
+          "N": "ACGT"}
+    kept = [c for c, kp in zip(cols, keep) if kp]
+    diff = sum(1 for x, y in kept if x != y and ("-" in (x, y) or not (set(IU.get(x, x)) & set(IU.get(y, y)))))
+    return 100.0 * (len(kept) - diff) / len(kept), len(kept), diff
+
+
+def table_s1_16S(ctx):
+    """Table S1 : 16S déposée (PCR, NCBI) contre chaque copie 16S extraite du génome (barrnap), alignement MUSCLE v5."""
+    out = ctx.p("rrna", "Table_S1_16S_deposit_vs_genome.tsv")
+    gt = ctx.analysis_set()
+    dep_dir, ext_dir = ctx.p("rrna", "deposees_NCBI"), ctx.p("rrna", "extraites_des_genomes")
+    wd = ctx.p("rrna", "muscle_pairs")
+    rows = []
+    for _, g in gt.iterrows():
+        if g.get("role") == "user":
+            continue
+        df_ = dep_dir / f"{g['id']}.fasta"
+        cf = ext_dir / f"{g['id']}_16S.fasta"
+        if not df_.exists() or not cf.exists():
+            continue
+        dep = next(SeqIO.parse(df_, "fasta")).seq
+        copies = [c.seq for c in SeqIO.parse(cf, "fasta")]
+        full = [c for c in copies if len(c) >= 300]
+        copies = full or copies   # fragments (< 300 pb, bord de contig) écartés ; les copies partielles restent comptées
+        if not copies:
+            continue
+        res = [muscle_pair_identity(ctx, dep, c, wd) for c in copies]
+        bi = max(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
+        wi = min(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
+        lens = [len(c) for c in copies]
+        rows.append({"Species": short_name(g["species"]), "Strain": strain_T(g.get("strain", "")),
+                     "Deposit accession": g.get("acc_16S", ""), "16S copies": len(copies),
+                     "Copy length (bp)": f"{len(lens)} × ({lens[0]})" if len(set(lens)) == 1 and len(lens) > 1 else "; ".join(map(str, lens)),
+                     "Best identity (%)": f"{res[bi][0]:.2f}", "Best differences (n)": res[bi][2],
+                     "Worst identity (%)": f"{res[wi][0]:.2f}", "Worst differences (n)": res[wi][2],
+                     "Aligned length (bp)": res[bi][1], "role": g.get("role", "")})
+    df = pd.DataFrame(rows)
+    df.to_csv(out, sep="\t", index=False)
+    return df
+
+
+def table_s1_note(ctx, df, G):
+    if df.empty:
+        return ""
+    best = df["Best identity (%)"].astype(float)
+    v = tool_versions(ctx)
+    return (f"Identity between the NCBI-deposited 16S rRNA gene sequence and every 16S rRNA gene copy recovered in silico from the "
+            f"corresponding whole-genome assembly (barrnap v{v.get('barrnap', '?')}), each copy aligned against the deposit with "
+            f"MUSCLE v{v.get('MUSCLE', '5')}. Best and worst identity are taken across all recovered copies, so a divergent or "
+            f"contaminant copy cannot be masked by a clean best hit; differences (n) is the nucleotide mismatch count underlying the "
+            f"adjacent identity value. Copy length is given as (copies × length) where every recovered copy shared the same length; "
+            f"lengths are listed individually where they differed. Best-copy identity for the {len(df)} taxa ranged "
+            f"{best.min():.2f}–{best.max():.2f}% (median {best.median():.2f}%).")
+
+def long_deposit_to_16S(ctx, acc, rec):
+    """Un « numéro 16S » qui renvoie à un contig WGS (cas réel : D. kurensis -> BLBE01000002, 488 kb) :
+    la copie 16S complète est extraite du contig avec barrnap ; sinon le dépôt est écarté."""
+    if len(rec.seq) <= 2500:
+        return rec
+    if not which("barrnap"):
+        log.warning(f"[16S] {acc} : {len(rec.seq)} pb (pas une séquence 16S) et barrnap absent : écarté")
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        fa = Path(td) / "c.fa"
+        SeqIO.write(SeqRecord(rec.seq, id="c", description=""), fa, "fasta")
+        r = subprocess.run(["barrnap", "--kingdom", "bac", "--quiet", str(fa)], capture_output=True, text=True)
+        best = None
+        for line in (r.stdout or "").splitlines():
+            f = line.split("\t")
+            if len(f) > 8 and "16S" in f[8]:
+                s, e = int(f[3]) - 1, int(f[4])
+                if best is None or e - s > best[1] - best[0]:
+                    best = (s, e, f[6])
+    if not best or best[1] - best[0] < 1200:
+        log.warning(f"[16S] {acc} : {len(rec.seq)} pb, aucune copie 16S complète dedans : dépôt écarté")
+        return None
+    seq = rec.seq[best[0]:best[1]]
+    if best[2] == "-":
+        seq = seq.reverse_complement()
+    log.info(f"[16S] {acc} est un contig de {len(rec.seq)} pb : copie 16S de {len(seq)} pb extraite (barrnap)")
+    return SeqRecord(seq, id=rec.id, description=rec.description + " [16S extracted from contig]")
+
+
 def step_rrna16s(ctx):
     add_user_genomes(ctx)
     gt = ctx.genome_table()
@@ -837,12 +1113,21 @@ def step_rrna16s(ctx):
     dep_dir, ext_dir = ctx.p("rrna", "deposees_NCBI"), ctx.p("rrna", "extraites_des_genomes")
     dep_dir.mkdir(exist_ok=True)
     ext_dir.mkdir(exist_ok=True)
-    # 1) séquences déposées (toutes les espèces LPSN + outgroup)
-    accs = list(sp["acc_16S"]) + list(gt.loc[gt.role == "outgroup", "acc_16S"])
+    complete_16S_accessions(ctx)
+    gt = ctx.genome_table()
+    # 1) séquences déposées (toutes les espèces LPSN + outgroup + numéros trouvés par code de souche)
+    accs = list(sp["acc_16S"]) + list(gt.loc[gt.role != "user", "acc_16S"])
     log.info(f"[16S] Téléchargement de {len([a for a in accs if a])} séquences 16S déposées (NCBI)")
     seqs = efetch_fasta(ctx, accs)
-    allsp = pd.concat([sp[["species", "acc_16S", "type_strains"]],
-                       gt.loc[gt.role == "outgroup", ["species", "acc_16S"]]], ignore_index=True)
+    for acc_ in list(seqs):
+        r_ = long_deposit_to_16S(ctx, acc_, seqs[acc_])
+        if r_ is None:
+            seqs.pop(acc_)
+        else:
+            seqs[acc_] = r_
+    allsp = pd.concat([gt.loc[gt.role != "user", ["species", "acc_16S"]], sp[["species", "acc_16S", "type_strains"]]],
+                      ignore_index=True)
+    allsp = allsp[allsp["acc_16S"] != ""].drop_duplicates("species")
     with open(ctx.p("rrna", "16S_deposees_toutes_especes.fasta"), "w") as fo:
         for _, r in allsp.iterrows():
             rec = seqs.get(r["acc_16S"])
@@ -1116,6 +1401,89 @@ def extract_traits(text, title=""):
     return tr
 
 
+
+PHYS_VERBS = [
+    (r"(?:utili[sz]es?|uses|assimilates?|can use|is able to use|are utili[sz]ed|is utili[sz]ed|are assimilated|is assimilated)", "Utilization of {}"),
+    (r"(?:acid is produced from|produces acid from|acid production from|acid formation from|acid is formed from)", "Acid from {}"),
+    (r"(?:hydroly[sz]es?|degrades?|decomposes?)", "Hydrolysis of {}"),
+]
+_LIST_STOP = re.compile(r"\b(?:as (?:the |a )?(?:sole|only) |as (?:sole |a )?(?:carbon|nitrogen|energy)|as sole|for growth|is observed|are observed|"
+                        r"\(|according to|in API|in the API|using API|by API|tests?\b)", re.I)
+
+
+def _split_items(s):
+    s = _LIST_STOP.split(s)[0]
+    s = re.sub(r"\s+", " ", s).strip(" ,.;:")
+    parts = re.split(r",\s*|\s+and\s+|\s+or\s+|;\s*", s)
+    out = []
+    for p_ in parts:
+        p_ = re.sub(r"^(?:the|of|from|for|to|weakly|also|only|such as|including|e\.g\.|activities of|activity of)\s+", "",
+                    p_.strip(), flags=re.I).strip(" .")
+        p_ = re.sub(r"^(?:the|of|from)\s+", "", p_, flags=re.I)
+        if re.search(r"\b(number|table|source|compounds?|substrates?|produced|weakly|several|various|following|most|some|all|none)\b", p_, re.I):
+            continue
+        if 2 < len(p_) <= 60 and not re.search(r"\b(cells?|colon|strain|growth|grow|temperature|pH|NaCl|%|°C)\b", p_, re.I):
+            out.append(p_)
+    return out
+
+
+def extract_physiology(text):
+    """Extraction (à vérifier) de TOUS les tests physiologiques et biochimiques cités dans une description d'espèce :
+    activités enzymatiques (positive/négative), utilisation de sources de carbone, production d'acide, hydrolyses,
+    réduction des nitrates, etc. Renvoie {caractère: '+', '−' ou 'w'}."""
+    t = re.sub(r"\s+", " ", text.replace("\u00ad", "").replace("‐", "-").replace("‑", "-"))
+    t = re.sub(r"-\s+(?=[a-z])", "-", t)
+    _keep = {"meso", "iso", "anteiso", "beta", "alpha", "myo", "keto", "oxo", "hydroxy", "methyl", "ethyl", "amino", "acetyl",
+             "glycyl", "leucyl", "seryl", "valyl", "cystyl", "phenyl", "naphthol", "phospho", "trans", "cis"}
+    t = re.sub(r"\b([a-z]{3,})-([a-z]{3,})\b", lambda m: m.group(0) if m.group(1).lower() in _keep or m.group(2).lower() in
+               ("galactosidase", "glucosidase", "mannosidase", "fucosidase", "glucuronidase", "arylamidase") else m.group(1) + m.group(2), t)
+    t = t.replace("ﬃ", "ffi").replace("ﬁ", "fi").replace("ﬂ", "fl")
+    res = {}
+
+    def put(items, val, fmt="{}"):
+        for it in items:
+            if fmt == "{}" and re.match(r"^[a-z]{2}", it):
+                it = it[0].upper() + it[1:]
+            elif fmt != "{}" and re.match(r"^[A-Z][a-z]", it):
+                it = it[0].lower() + it[1:]
+            k = fmt.format(it)
+            if k not in res or res[k] == "w":
+                res[k] = val
+    for sent in re.split(r"(?<=[.;])\s+(?=[A-Z])", t):
+        s = sent.strip()
+        # « Positive for A, B and C » / « negative for D »
+        for m in re.finditer(r"\b(positive|negative|weakly positive)\s+(?:reactions?\s+)?(?:for|with)\s+([^.;]+?)(?=(?:\.|;|,?\s*(?:but|while|whereas)\b|\s+(?:and\s+)?(?:negative|positive)\s+(?:for|with)|$))", s, re.I):
+            v = {"positive": "+", "negative": "−", "weakly positive": "w"}[m.group(1).lower()]
+            put(_split_items(m.group(2)), v)
+        # « A and B (activities/reactions) are positive / negative / variable / weak »
+        m = re.search(r"^(.{3,260}?)\s+(?:activities\s+|activity\s+|reactions?\s+|tests?\s+)?(?:are|is)\s+(?:also\s+)?(positive|negative|variable|weak(?:ly positive)?)\b", s, re.I)
+        if m and not re.search(r"Gram|stain|cells?\b|colon", m.group(1), re.I):
+            v = {"positive": "+", "negative": "−", "variable": "v"}.get(m.group(2).lower(), "w")
+            put(_split_items(re.sub(r"^.*?:\s*|^(?:The\s+)?(?:results? of\s+)?", "", m.group(1))), v)
+        for verb, fmt in PHYS_VERBS:
+            for m in re.finditer(rf"(does not|do not|cannot|is not able to|are not|is not|not)?\s*\b{verb}\s+([^.;]+)", s, re.I):
+                neg = bool(m.group(1))
+                body = m.group(2)
+                pieces = re.split(r"\bbut not\b|\bbut does not (?:\w+ )?|\bwhereas\b|\bwhile\b", body, maxsplit=1, flags=re.I)
+                put(_split_items(pieces[0]), "−" if neg else "+", fmt)
+                if len(pieces) > 1:
+                    put(_split_items(pieces[1]), "−", fmt)
+        # « Gelatin and casein are hydrolysed, but starch is not »
+        m = re.search(r"^(.{3,200}?)\s+(?:are|is)\s+(not\s+)?(?:hydroly[sz]ed|degraded)(?:,?\s*but\s+(.{3,150}?)\s+(?:are|is)\s+not)?", s, re.I)
+        if m:
+            put(_split_items(m.group(1)), "−" if m.group(2) else "+", "Hydrolysis of {}")
+            if m.group(3):
+                put(_split_items(m.group(3)), "−", "Hydrolysis of {}")
+        if re.search(r"nitrates? (?:is|are) (?:not )?reduced|reduces? nitrates?|nitrate reduction", s, re.I):
+            res["Nitrate reduction"] = "−" if re.search(r"nitrates? (?:is|are) not reduced|does not reduce nitrate|nitrate reduction is negative|negative for nitrate", s, re.I) else "+"
+        for k, pat in (("H2S production", r"H\s?2\s?S"), ("Indole production", r"\bindole\b"), ("Urease", r"\burease\b")):
+            if re.search(pat, s) and k not in res:
+                if re.search(r"\b(?:not|negative|no)\b[^.]{0,40}" + pat + "|" + pat + r"[^.]{0,30}\b(?:not|negative)\b", s, re.I):
+                    res[k] = "−"
+                elif re.search(r"\bpositive\b|\bproduc", s, re.I):
+                    res[k] = "+"
+    return {k: v for k, v in res.items() if not re.search(r"°C|%|optimum|range|\bpH\b", k, re.I)}
+
 def description_section(text, epithet):
     m = re.search(r"Description of\s+(?:[A-Z][a-z]+\s+)?" + re.escape(epithet), text)
     return text[m.start(): m.start() + 4000] if m else ""
@@ -1258,7 +1626,7 @@ def step_articles(ctx):
     tdir = ctx.p("articles", "text")
     tdir.mkdir(exist_ok=True)
     bykey = df.set_index("key")
-    trows, drows = [], []
+    trows, drows, prows = [], [], []
     for _, s in sp.iterrows():
         ks = [desc.get(s["species"] + "|original"), desc.get(s["species"])]
         ks = [k for k in ks if k and k in bykey.index]
@@ -1280,6 +1648,10 @@ def step_articles(ctx):
                 texts.append(r["abstract"])
                 src.append("abstract")
         tr = extract_traits(" ".join(texts), r0["title"])
+        phys = extract_physiology(" ".join(x for x, s_ in zip(texts, src) if s_.startswith("PDF")) or " ".join(texts))
+        for k_, v_ in phys.items():
+            prows.append({"Species": s["species"], "Characteristic": k_, "Value": v_, "Reference": r0["reference"],
+                          "Reference key": ks[0]})
         trows.append({"Species": s["species"], "Type strain": strain_T(str(s.get("type_strains", "")).split(";")[0].strip()) if s.get("type_strains") else "",
                       "Reference key": ks[0], "Reference": r0["reference"], "Text used": " + ".join(dict.fromkeys(src)), **tr})
         drows.append({"species": s["species"], "key": ks[0], "reference": r0["reference"], "source": " + ".join(dict.fromkeys(src))})
@@ -1288,6 +1660,9 @@ def step_articles(ctx):
     lt = pd.DataFrame(trows)
     with pd.ExcelWriter(ctx.p("articles", "Literature_traits.xlsx")) as xw:
         lt.to_excel(xw, sheet_name="Traits", index=False)
+        pdf_ = pd.DataFrame(prows, columns=["Species", "Characteristic", "Value", "Reference", "Reference key"])
+        pdf_.to_excel(xw, sheet_name="Physiology (all tests)", index=False)
+        pdf_.to_csv(ctx.p("articles", "Literature_physiology.tsv"), sep="\t", index=False)
         pd.DataFrame({"Note": ["Values were extracted automatically from the abstracts and open-access PDFs of the original "
                                "species descriptions (text mining). They MUST be checked against the original articles "
                                "before use in a manuscript."]}).to_excel(xw, sheet_name="README", index=False)
@@ -1596,6 +1971,7 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals
     axh.text(n, -0.25, "ANI (%) — upper triangle", ha="right", va="bottom", fontsize=fs_lab, fontweight="bold")
     axh.text(0, n + 0.25, "AAI (%) — lower triangle", ha="left", va="top", fontsize=fs_lab, fontweight="bold")
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    save_tiff(fig, Path(out_png))
     fig.savefig(out_png.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(out_png.with_suffix(".svg"), bbox_inches="tight")  # modifiable dans Inkscape (texte éditable)
     plt.close(fig)
@@ -1631,6 +2007,86 @@ def find_candidate_clusters(ctx, ani_sym, aai_sym, gt):
     return pairs, clusters
 
 
+
+# =====================================================================
+#  ANIb (Goris et al. 2007) pour les paires trop éloignées pour FastANI / skani (< ~75–82 %)
+# =====================================================================
+
+def anib_direction(ctx, q, r, wd):
+    """ANIb q -> r : fragments de 1 020 nt de q, BLASTN contre r ; meilleur hit retenu si identité ≥ 30 %
+    et alignement ≥ 70 % du fragment ; ANIb = moyenne des identités (paramètres de pyani)."""
+    qid, rid = genome_id_from_path(q), genome_id_from_path(r)
+    frag = wd / f"{qid}.frag.fna"
+    if not frag.exists():
+        with open(frag, "w") as fo:
+            k = 0
+            for rec in SeqIO.parse(q, "fasta"):
+                s = str(rec.seq)
+                for i in range(0, len(s) - 99, 1020):
+                    piece = s[i:i + 1020]
+                    if len(piece) >= 100:
+                        k += 1
+                        fo.write(f">f{k}\n{piece}\n")
+    db = wd / f"{rid}.db"
+    if not Path(str(db) + ".nsq").exists() and not Path(str(db) + ".00.nsq").exists():
+        run(["makeblastdb", "-in", r, "-dbtype", "nucl", "-out", db], log_file=wd / "makeblastdb.log")
+    out = wd / f"{qid}__{rid}.tsv"
+    if not out.exists():
+        run(["blastn", "-task", "blastn", "-query", frag, "-db", db, "-out", out, "-xdrop_gap_final", "150",
+             "-penalty", "-1", "-reward", "1", "-dust", "no", "-max_target_seqs", "1", "-max_hsps", "1",
+             "-num_threads", str(ctx.threads), "-outfmt", "6 qseqid sseqid length mismatch pident nident qlen gaps bitscore"])
+    best = {}
+    with open(out) as fh:
+        for line in fh:
+            f = line.rstrip().split("\t")
+            if len(f) < 9:
+                continue
+            b = float(f[8])
+            if f[0] not in best or b > best[f[0]][0]:
+                best[f[0]] = (b, float(f[4]), int(f[2]), int(f[7]), int(f[6]))
+    ids_ = [v[1] for v in best.values() if v[1] >= 30 and (v[2] - v[3]) / max(v[4], 1) >= 0.7]
+    return round(sum(ids_) / len(ids_), 4) if ids_ else None
+
+
+def fill_ani_anib(ctx, ani_pairs, ids, files):
+    """Complète les paires sans valeur FastANI/skani par l'ANIb (BLAST+)."""
+    if str(ctx.cfg.get("ani_fill_missing", "anib")).lower() in ("no", "non", "false", "0", "none") or not which("blastn"):
+        if not which("blastn"):
+            log.warning("[ANI] BLAST+ introuvable : les paires < seuil de FastANI restent sans valeur")
+        return set()
+    miss = [(a_, b_) for i_, a_ in enumerate(ids) for b_ in ids[i_ + 1:]
+            if (a_, b_) not in ani_pairs and (b_, a_) not in ani_pairs]
+    cap = int(ctx.cfg.get("anib_max_pairs", 150))
+    if not miss:
+        return set()
+    if len(miss) > cap:
+        log.warning(f"[ANI] {len(miss)} paires sans valeur : ANIb limité aux {cap} premières (option anib_max_pairs)")
+        miss = miss[:cap]
+    log.info(f"[ANI] {len(miss)} paire(s) sous le seuil de détection : calcul ANIb (BLASTN, Goris et al. 2007)")
+    wd = ctx.p("ogri", "anib")
+    wd.mkdir(exist_ok=True)
+    done = set()
+    for k, (a_, b_) in enumerate(miss, 1):
+        v1 = anib_direction(ctx, files[a_], files[b_], wd)
+        v2 = anib_direction(ctx, files[b_], files[a_], wd)
+        if v1 is not None:
+            ani_pairs[(a_, b_)] = v1
+        if v2 is not None:
+            ani_pairs[(b_, a_)] = v2
+        if v1 is not None or v2 is not None:
+            done.add(tuple(sorted((a_, b_))))
+        if k % 10 == 0:
+            log.info(f"  ANIb {k}/{len(miss)}")
+    pd.DataFrame(sorted(done), columns=["genome_a", "genome_b"]).to_csv(ctx.p("ogri", "ANIb_pairs.tsv"), sep="\t", index=False)
+    return done
+
+
+def anib_pairs(ctx):
+    f = ctx.p("ogri", "ANIb_pairs.tsv")
+    if not f.exists():
+        return set()
+    return {tuple(sorted(x)) for x in pd.read_csv(f, sep="\t", dtype=str).itertuples(index=False)}
+
 def step_ani(ctx):
     add_user_genomes(ctx)
     gt = ctx.genome_table()
@@ -1647,7 +2103,7 @@ def step_ani(ctx):
     if focal_ids:
         n = int(ctx.cfg.get("n_closest", 20))
         log.info(f"[ANI] Mode focal : {focal} ; recherche des {n} espèces les plus proches")
-        pre = run_fastani(ctx, [files[i] for i in focal_ids], [files[i] for i in ids if i not in og_ids],
+        pre = run_ani(ctx, [files[i] for i in focal_ids], [files[i] for i in ids if i not in og_ids],
                           ctx.p("ogri", "fastani_focal_vs_tous.tsv"))
         best = defaultdict(float)
         for (q, r), v in pre.items():
@@ -1661,12 +2117,25 @@ def step_ani(ctx):
     else:
         gt["focal"] = gt["id"].isin(user_ids).map({True: "oui", False: ""})
     gt.to_csv(ctx.p("infos", "jeu_analyse.tsv"), sep="\t", index=False)
-    log.info(f"[ANI] FastANI tous-contre-tous sur {len(ids)} génomes")
-    ani_pairs = run_fastani(ctx, [files[i] for i in ids], [files[i] for i in ids],
-                            ctx.p("ogri", "fastani_brut.tsv"))
+    tool = ani_tool(ctx)
+    ctx.p("infos", "ani_tool.txt").write_text(tool)
+    log.info(f"[ANI] {'skani' if tool == 'skani' else 'FastANI'} tous-contre-tous sur {len(ids)} génomes")
+    ani_pairs = run_ani(ctx, [files[i] for i in ids], [files[i] for i in ids],
+                        ctx.p("ogri", f"{tool}_brut.tsv"))
+    ctx.p("ogri", "ANIb_pairs.tsv").unlink(missing_ok=True)
+    fill_ani_anib(ctx, ani_pairs, ids, files)
     log.info("[AAI] FastAAI tous-contre-tous")
     aai_pairs = run_fastaai(ctx, ids)
     high = {tuple(sorted(k)) for k, v in aai_pairs.items() if v == "HIGH"}
+    # FastAAI incohérent avec l'ANI (ANI ≥ 90 % mais AAI estimée < 90 %) : recalcul exact aussi
+    incoh = set()
+    for (a_, b_), v in ani_pairs.items():
+        w = aai_pairs.get((a_, b_), aai_pairs.get((b_, a_)))
+        if isinstance(v, (int, float)) and v >= 90 and isinstance(w, (int, float)) and w < 90:
+            incoh.add(tuple(sorted((a_, b_))))
+    if incoh - high:
+        log.info(f"[AAI] {len(incoh - high)} paire(s) où l'AAI estimée par FastAAI contredit l'ANI (≥ 90 %) : calcul exact")
+    high |= incoh
     if high:
         log.info(f"[AAI] {len(high)} paire(s) > 90 % : calcul exact par meilleurs hits réciproques (DIAMOND)")
     for a_, b_ in high:
@@ -1722,9 +2191,22 @@ def support_value(clade):
     return raw, nums
 
 
+def save_tiff(fig, png):
+    """Copie TIFF 300 dpi (compression LZW), format demandé par IJSEM et la plupart des revues."""
+    try:
+        fig.savefig(Path(png).with_suffix(".tif"), dpi=300, bbox_inches="tight", pil_kwargs={"compression": "tiff_lzw"})
+    except Exception as e:
+        log.debug(f"TIFF non écrit : {e}")
+
+
 def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", min_support=70,
-              scale_label="substitutions per site", title=None, highlight=None):
+              scale_label="substitutions per site", title=None, highlight=None, cladogram=False):
+    """Arbre au style des figures de référence. cladogram=True : topologie seule (arbre de parcimonie), feuilles alignées,
+    sans barre d'échelle, comme sur le modèle de la laboratoire."""
     tree = Phylo.read(tree, "newick") if isinstance(tree, (str, Path)) else tree
+    for c in tree.find_clades():  # RapidNJ peut produire des longueurs négatives : elles faisaient partir des branches vers la gauche
+        if c.branch_length is not None and c.branch_length < 0:
+            c.branch_length = 0.0
     if outgroup:
         try:
             tree.root_with_outgroup(outgroup)
@@ -1740,8 +2222,12 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
     terms = tree.get_terminals()
     n = len(terms)
     depths = tree.depths()
-    if not max(depths.values() or [0]):
+    if cladogram or not max(depths.values() or [0]):
         depths = tree.depths(unit_branch_lengths=True)
+        if cladogram:  # feuilles alignées à droite
+            mx = max(depths[t] for t in terms)
+            for t_ in terms:
+                depths[t_] = mx
     ypos = {t: i for i, t in enumerate(terms)}
 
     def calc_y(c):
@@ -1773,16 +2259,19 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
         lab = labels.get(t.name, t.name)
         draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=8, direction="right",
                    weight="bold" if t.name in highlight else "normal")
-    # barre d'échelle
-    sb = 10 ** math.floor(math.log10(maxd / 5)) if maxd > 0 else 0.01
-    for mult in (5, 2, 1):
-        if sb * mult <= maxd / 4:
-            sb *= mult
-            break
-    y0 = n + 0.5
-    ax.plot([0, sb], [y0, y0], color="black", lw=1)
-    ax.text(sb / 2, y0 + 0.35, f"{sb:g}", ha="center", va="top", fontsize=7)
-    Path(out_png).with_suffix(".scale.txt").write_text(f"{sb:g}")  # pour la légende (Bar, x substitutions…)
+    # barre d'échelle (pas pour un cladogramme)
+    if not cladogram:
+        sb = 10 ** math.floor(math.log10(maxd / 5)) if maxd > 0 else 0.01
+        for mult in (5, 2, 1):
+            if sb * mult <= maxd / 4:
+                sb *= mult
+                break
+        y0 = n + 0.5
+        ax.plot([0, sb], [y0, y0], color="black", lw=1)
+        ax.text(sb / 2, y0 + 0.35, f"{sb:g}", ha="center", va="top", fontsize=7)
+        Path(out_png).with_suffix(".scale.txt").write_text(f"{sb:g}")  # pour la légende (Bar, x substitutions…)
+    else:
+        Path(out_png).with_suffix(".scale.txt").write_text("cladogram")
     ax.set_xlim(-maxd * 0.02, maxd * 1.75)
     ax.set_ylim(n + 1.5, -1)
     ax.axis("off")
@@ -1790,6 +2279,7 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
         ax.set_title(title, fontsize=9)
     fig.tight_layout()
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    save_tiff(fig, Path(out_png))
     fig.savefig(Path(out_png).with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(Path(out_png).with_suffix(".svg"), bbox_inches="tight")  # modifiable dans Inkscape (texte éditable)
     plt.close(fig)
@@ -1892,7 +2382,7 @@ def step_trees16s(ctx):
             log.warning(f"  arbre manquant : {tf}")
             continue
         draw_tree(tf, labels, ctx.p("fig", f"{name}.png"), outgroup=og, support_kind=kind,
-                  min_support=minsup, title=None, highlight=focal)
+                  min_support=minsup, title=None, highlight=focal, cladogram="_MP" in name)
         export_itol(tf, gt, ctx.p("fig", f"{name}_pour_iTOL.nwk"), with_16S=True)
     log.info("[16S] Figures -> 06_Figures/ (Fig3 ML, FigS1 NJ, FigS2 MP)")
 
@@ -2332,6 +2822,8 @@ METHOD_REFS = {
     "farris1972": ("Farris JS. Estimating phylogenetic trees from distance matrices. Am Nat 1972;106:645–668.", "10.1086/282802"),
     "phyd3": ("Kreft Ł, Botzki A, Coppens F, Vandepoele K, Van Bel M. PhyD3: a phylogenetic tree viewer with extended phyloXML support for functional genomics data visualization. Bioinformatics 2017;33:2946–2947.", "10.1093/bioinformatics/btx324"),
     "fastani": ("Jain C, Rodriguez-R LM, Phillippy AM, Konstantinidis KT, Aluru S. High throughput ANI analysis of 90K prokaryotic genomes reveals clear species boundaries. Nat Commun 2018;9:5114.", "10.1038/s41467-018-07641-9"),
+    "goris2007": ("Goris J, Konstantinidis KT, Klappenbach JA, Coenye T, Vandamme P, Tiedje JM. DNA–DNA hybridization values and their relationship to whole-genome sequence similarities. Int J Syst Evol Microbiol 2007;57:81–91.", "10.1099/ijs.0.64483-0"),
+    "blast": ("Camacho C, Coulouris G, Avagyan V, Ma N, Papadopoulos J, Bealer K, Madden TL. BLAST+: architecture and applications. BMC Bioinformatics 2009;10:421.", "10.1186/1471-2105-10-421"),
     "fastaai": ("Gerhardt K, Ruiz-Perez CA, Rodriguez-R LM, Jain C, Tiedje JM, et al. FastAAI: efficient estimation of genome average amino acid identity and phylum-level relationships using tetramers of universal proteins. Nucleic Acids Res 2025;53:gkaf348.", "https://github.com/cruizperez/FastAAI"),
     "diamond": ("Buchfink B, Reuter K, Drost H-G. Sensitive protein alignments at tree-of-life scale using DIAMOND. Nat Methods 2021;18:366–368.", "10.1038/s41592-021-01101-x"),
     "konstantinidis2005": ("Konstantinidis KT, Tiedje JM. Towards a genome-based taxonomy for prokaryotes. J Bacteriol 2005;187:6258–6264.", "10.1128/JB.187.18.6258-6264.2005"),
@@ -2350,8 +2842,14 @@ METHOD_REFS = {
     "checkm": ("Parks DH, Imelfort M, Skennerton CT, Hugenholtz P, Tyson GW. CheckM: assessing the quality of microbial genomes recovered from isolates, single cells, and metagenomes. Genome Res 2015;25:1043–1055.", "10.1101/gr.186072.114"),
     "chun2018": ("Chun J, Oren A, Ventosa A, Christensen H, Arahal DR, et al. Proposed minimal standards for the use of genome data for the taxonomy of prokaryotes. Int J Syst Evol Microbiol 2018;68:461–466.", "10.1099/ijsem.0.002516"),
     "riesco2024": ("Riesco R, Trujillo ME. Update on the proposed minimal standards for the use of genome data for the taxonomy of prokaryotes. Int J Syst Evol Microbiol 2024;74:006300.", "10.1099/ijsem.0.006300"),
+    "skani": ("Shaw J, Yu YW. Fast and robust metagenomic sequence comparison through sparse chaining with skani. Nat Methods 2023;20:1661–1665.", "10.1038/s41592-023-02018-3"),
+    "pocp": ("Qin Q-L, Xie B-B, Zhang X-Y, Chen X-L, Zhou B-C, et al. A proposed genus boundary for the prokaryotes based on genomic insights. J Bacteriol 2014;196:2210–2215.", "10.1128/JB.01688-14"),
+    "pocpu": ("Pauvert C, Hitch TCA, Clavel T. Fast and robust estimate of bacterial genus novelty using the percentage of conserved proteins with unique matches (POCPu). PeerJ 2025;13:e20259.", "10.7717/peerj.20259"),
+    "mimag": ("Bowers RM, Kyrpides NC, Stepanauskas R, Harmon-Smith M, Doud D, et al. Minimum information about a single amplified genome (MISAG) and a metagenome-assembled genome (MIMAG) of bacteria and archaea. Nat Biotechnol 2017;35:725–731.", "10.1038/nbt.3893"),
+    "checkm2": ("Chklovski A, Parks DH, Woodcroft BJ, Tyson GW. CheckM2: a rapid, scalable and accurate tool for assessing microbial genome quality using machine learning. Nat Methods 2023;20:1203–1212.", "10.1038/s41592-023-01940-w"),
+    "gtdb_bac120": ("Parks DH, Chuvochina M, Waite DW, Rinke C, Skarshewski A, et al. A standardized bacterial taxonomy based on genome phylogeny substantially revises the tree of life. Nat Biotechnol 2018;36:996–1004.", "10.1038/nbt.4229"),
     "kim2014": ("Kim M, Oh H-S, Park S-C, Chun J. Towards a taxonomic coherence between average nucleotide identity and 16S rRNA gene sequence similarity for species demarcation of prokaryotes. Int J Syst Evol Microbiol 2014;64:346–351.", "10.1099/ijs.0.059774-0"),
-    "icnp2023": ("Oren A, Arahal DR, Göker M, Moore ERB, Rossello-Mora R, et al. International Code of Nomenclature of Prokaryotes. Prokaryotic Code (2022 Revision). Int J Syst Evol Microbiol 2023;73:005585.", "10.1099/ijsem.0.005585"),
+    "icnp2023": ("Oren A, Arahal DR, Christensen H, Göker M, Manaia CM, et al. International Code of Nomenclature of Prokaryotes. Prokaryotic Code (2025 Revision). Int J Syst Evol Microbiol 2026;76:006979.", "10.1099/ijsem.0.006979"),
     # méthodes de laboratoire du modèle (sections à compléter)
     "sasser1990": ("Sasser M. Identification of bacteria by gas chromatography of cellular fatty acids. MIDI Technical Note 101. Newark, DE: MIDI Inc; 1990.", ""),
     "schleifer1972": ("Schleifer KH, Kandler O. Peptidoglycan types of bacterial cell walls and their taxonomic implications. Bacteriol Rev 1972;36:407–477.", "10.1128/br.36.4.407-477.1972"),
@@ -2366,12 +2864,136 @@ def tbc(what=""):
     return f"[TO BE COMPLETED: {what}]" if what else TBC
 
 
-class RefBook:
-    """Numérote les références dans l'ordre de première citation ([1], [2, 3], [4–7])."""
+JOURNALS = {
+    # cite : numbered ([1], ordre de citation) | authoryear ((Nom et al. 2020), liste alphabétique)
+    "IJSEM": dict(name="International Journal of Systematic and Evolutionary Microbiology", short="IJSEM", cite="numbered",
+                  reflist="ijsem", abstract_max=250, keywords_max=6,
+                  url="https://www.microbiologyresearch.org/journal/ijsem/prepare-your-article",
+                  notes=["Abstract ≤250 words, single paragraph, no references.",
+                         "References numbered in order of citation, in square brackets.",
+                         "Protologue (description) with etymology, type strain deposited in two culture collections in "
+                         "different countries, GenBank accessions of 16S rRNA gene and genome.",
+                         "Figures: TIFF/EPS ≥300 dpi; supplementary material in a single file."]),
+    "CURRMICROBIOL": dict(name="Current Microbiology", short="CurrMicrobiol", cite="numbered", reflist="springer",
+                          abstract_max=250, keywords_max=6, url="https://link.springer.com/journal/284/submission-guidelines",
+                          notes=["References cited by sequential numbers in square brackets; list in order of appearance.",
+                                 "16S rRNA gene comparison (>1000 nt) with type strains of validly named species is mandatory.",
+                                 "Fill in and upload the journal's author checklist with the submission.",
+                                 "Statements and declarations (funding, competing interests, author contributions) required."]),
+    "ARCHMICROBIOL": dict(name="Archives of Microbiology", short="ArchMicrobiol", cite="authoryear", reflist="springer",
+                          abstract_max=250, keywords_max=6, url="https://link.springer.com/journal/203/submission-guidelines",
+                          notes=["References cited by name and year in parentheses; list alphabetical.",
+                                 "Figures preferably as TIFF files.",
+                                 "Full genome sequence data encouraged for descriptions of new taxa."]),
+    "ANTONIE": dict(name="Antonie van Leeuwenhoek", short="Antonie", cite="authoryear", reflist="springer",
+                    abstract_max=250, keywords_max=6, url="https://link.springer.com/journal/10482/submission-guidelines",
+                    notes=["Springer basic reference style (name and year in the text; alphabetical list) — check the "
+                           "current instructions to authors.",
+                           "Statements and declarations required."]),
+    "BIOLOGIA": dict(name="Biologia", short="Biologia", cite="authoryear", reflist="springer",
+                     abstract_max=250, keywords_max=6, url="https://link.springer.com/journal/11756/submission-guidelines",
+                     notes=["Reference list alphabetized by the last name of the first author, then chronologically.",
+                            "Include DOIs as full links in the reference list where available."]),
+}
 
-    def __init__(self, bib):
+
+
+def _range_nums(s):
+    """« 4–37 (optimum 22–30) » -> (4.0, 37.0)"""
+    m = re.match(r"\s*(-?\d+(?:[.,]\d+)?)\s*[–-]\s*(-?\d+(?:[.,]\d+)?)", str(s))
+    return (float(m.group(1).replace(",", ".")), float(m.group(2).replace(",", "."))) if m else None
+
+
+def emended_amendments(D, sen, jun):
+    """Amendements (règles ICNP / pratique IJSEM) : caractères dont l'état diffère entre les souches types de deux noms
+    fusionnés -> « variable (positive for strain A, negative for strain B) » ; gammes de croissance élargies."""
+    g = D["g"]
+    sA, sB = g.loc[sen, "species"], g.loc[jun, "species"]
+    tA, tB = Tm(g.loc[sen, "strain2"]), Tm(g.loc[jun, "strain2"])
+    out = []
+    lit = D["lit"]
+    LA = lit.loc[sA] if (len(lit) and sA in lit.index) else {}
+    LB = lit.loc[sB] if (len(lit) and sB in lit.index) else {}
+    for key, unit, lab in (("Temperature range (°C)", " °C", "temperature range for growth"), ("pH range", "", "pH range for growth"),
+                           ("NaCl range (%, w/v)", "% (w/v)", "NaCl range for growth")):
+        a_, b_ = (LA.get(key, "") if len(LA) else ""), (LB.get(key, "") if len(LB) else "")
+        ra, rb_ = _range_nums(a_), _range_nums(b_)
+        if ra and rb_ and ra != rb_:
+            lo, hi = min(ra[0], rb_[0]), max(ra[1], rb_[1])
+            out.append(f"The {lab} is {lo:g}–{hi:g}{unit}.")
+    var = []
+    for key in ("Motility", "Oxygen requirement", "Colony colour", "Catalase", "Oxidase", "Menaquinones", "Polar lipids"):
+        a_, b_ = (LA.get(key, "") if len(LA) else ""), (LB.get(key, "") if len(LB) else "")
+        if a_ and b_ and a_.strip().lower() != b_.strip().lower():
+            var.append((lc(key), a_, b_))
+    ph = D.get("phys")
+    if ph is not None and len(ph):
+        va = {r["Characteristic"]: r["Value"] for _, r in ph[ph["Species"] == sA].iterrows()}
+        vb = {r["Characteristic"]: r["Value"] for _, r in ph[ph["Species"] == sB].iterrows()}
+        for k in sorted(set(va) & set(vb), key=phys_rank):
+            if va[k] != vb[k] and "v" not in (va[k], vb[k]):
+                var.append((k, va[k], vb[k]))
+    word = {"+": "positive", "−": "negative", "w": "weakly positive"}
+    simple = [v for v in var if v[1] in word and v[2] in word]
+    other = [v for v in var if v not in simple]
+    groups = {}
+    for k, a, b in simple:
+        groups.setdefault((b, a), []).append(lc(k) if not re.match(r"^[A-Z]{2}", k) else k)
+    for (b, a), ks in groups.items():
+        names = andjoin(ks)
+        out.append(f"{names[0].upper() + names[1:]} {'is' if len(ks) == 1 else 'are'} variable ({word[b]} for strain {tB}, "
+                   f"{word[a]} for strain {tA}).")
+    for k, a, b in other:
+        out.append(f"{k[0].upper() + k[1:]}: {a} (strain {tA}) or {b} (strain {tB}).")
+    return out
+
+
+def journal_cfg(ctx):
+    k = re.sub(r"[^A-Z]", "", str(ctx.cfg.get("journal", "IJSEM")).upper())
+    alias = {"IJSEM": "IJSEM", "CURRENTMICROBIOLOGY": "CURRMICROBIOL", "CURRMICROBIOL": "CURRMICROBIOL",
+             "ARCHIVESOFMICROBIOLOGY": "ARCHMICROBIOL", "ARCHMICROBIOL": "ARCHMICROBIOL", "ANTONIEVANLEEUWENHOEK": "ANTONIE",
+             "ANTONIE": "ANTONIE", "BIOLOGIA": "BIOLOGIA"}
+    return JOURNALS[alias.get(k, "IJSEM")]
+
+
+def _ref_parts(text):
+    """Découpe une référence au format IJSEM « Auteurs. Titre. Revue Année;vol:pages. » -> (auteurs, année, titre, reste)."""
+    m = re.match(r"^(.+?(?:et al|[A-Z]{1,3}))\.\s+(.+?)\.\s+(.+?)\s+((?:19|20)\d{2})([;,:].*|\.?)$", text.strip())
+    if m:
+        return m.group(1), m.group(4), m.group(2), (m.group(3) + " " + m.group(5).lstrip(";,: ")).strip(" .")
+    y = re.search(r"\b((?:19|20)\d{2})\b", text)
+    a = text.split(".")[0]
+    return a, (y.group(1) if y else "n.d."), "", text
+
+
+def _author_year(text):
+    authors, year, _, _ = _ref_parts(text)
+    first = re.split(r"[ ,]", authors.strip())[0] if authors.strip() else "Anonymous"
+    n = authors.count(",") + 1
+    if "et al" in authors or n >= 3:
+        return f"{first} et al. {year}"
+    if n == 2:
+        second = re.split(r"[ ,]", authors.split(",")[1].strip())[0]
+        return f"{first} and {second} {year}"
+    return f"{first} {year}"
+
+
+def springer_ref(text):
+    authors, year, title, rest = _ref_parts(text)
+    if authors.endswith("et al"):
+        authors += "."
+    rest = re.sub(r"\s*(\d+):(\S+)", r" \1:\2", rest)
+    return f"{authors} ({year}) {title}. {rest}".replace(" .", ".").strip() if title else text
+
+
+class RefBook:
+    """Numérote les références dans l'ordre de première citation ([1], [2, 3], [4–7]) ou, style « authoryear »,
+    cite (Nom et al. 2020) avec une liste alphabétique (revues Springer : Arch Microbiol, Antonie, Biologia)."""
+
+    def __init__(self, bib, style="numbered", reflist="ijsem"):
         self.order, self.extra = [], {}
         self.bib = bib
+        self.style, self.reflist = style, reflist
 
     def text(self, k):
         if k in METHOD_REFS:
@@ -2392,6 +3014,10 @@ class RefBook:
             nums.append(self.order.index(k) + 1)
         if not nums:
             return ""
+        if self.style == "authoryear":
+            labs = sorted(dict.fromkeys(_author_year(self.text(self.order[n - 1])) for n in nums),
+                          key=lambda s: (re.search(r"\d{4}", s).group(0) if re.search(r"\d{4}", s) else "9999", s))
+            return "(" + "; ".join(labs) + ")"
         nums = sorted(set(nums))
         out, i = [], 0
         while i < len(nums):
@@ -2403,7 +3029,10 @@ class RefBook:
         return "[" + ", ".join(out) + "]"
 
     def listing(self):
-        return [f"{n}.\t{self.text(k)}" for n, k in enumerate(self.order, 1)]
+        fmt = springer_ref if self.reflist == "springer" else (lambda s: s)
+        if self.style == "authoryear":
+            return sorted((fmt(self.text(k)) for k in self.order), key=lambda s: s.lower())
+        return [f"{n}.\t{fmt(self.text(k))}" for n, k in enumerate(self.order, 1)]
 
 
 # ---------------------------------------------------------------------
@@ -2489,6 +3118,19 @@ def taxo_data(ctx):
     novel = list(dict.fromkeys(novel))
     reclass = [r for res in interps for r in res if r["kind"] in ("synonym", "synonym?", "subspecies")]
     mode = "novel" if novel else ("reclass" if reclass else ("member" if member else "survey"))
+    want = str(ctx.cfg.get("study_type", "auto") or "auto").strip().lower()
+    want = {"novel": "novel", "new": "novel", "description": "novel", "new_taxa": "novel", "reclassification": "reclass",
+            "reclass": "reclass", "comparative": "survey", "survey": "survey", "auto": ""}.get(want, "")
+    if want and want != mode:
+        if want == "novel" and not novel:
+            log.warning("[Type d'étude] « description de nouveau taxon » demandée, mais aucune de vos souches n'apparaît "
+                        "comme une espèce nouvelle (ANI/dDDH) : mode automatique conservé (" + mode + ")")
+        elif want == "reclass" and not reclass:
+            log.warning("[Type d'étude] « reclassification » demandée, mais aucune paire de souches types ne dépasse les "
+                        "seuils d'espèce : manuscrit rédigé en étude comparative")
+            mode = "survey"
+        else:
+            mode = want
     ing = [i for i in gt.loc[gt.role == "ingroup", "id"]]
     og = list(gt.loc[gt.role == "outgroup", "id"])
     bibf = ctx.p("articles", "bibliography.tsv")
@@ -2502,11 +3144,13 @@ def taxo_data(ctx):
     gpubs = pd.read_csv(gpf, sep="\t", dtype=str).fillna("") if gpf.exists() and gpf.stat().st_size > 1 else pd.DataFrame()
     gif = ctx.p("infos", "genres_LPSN.tsv")
     ginfo = pd.read_csv(gif, sep="\t", dtype=str).fillna("") if gif.exists() else pd.DataFrame()
+    phf = ctx.p("articles", "Literature_physiology.tsv")
+    phys = pd.read_csv(phf, sep="\t", dtype=str).fillna("") if phf.exists() and phf.stat().st_size > 1 else pd.DataFrame()
     t16 = ctx.p("rrna", "comparaison_16S_depot_vs_genome.tsv")
     r16 = pd.read_csv(t16, sep="\t", dtype=str).fillna("").set_index("id") if t16.exists() else pd.DataFrame()
-    return dict(gt=gt, g=g, ani=ani, aai=aai, ddh=ddh, clusters=clusters, groups=groups, interps=interps,
+    return dict(gt=gt, g=g, ani=ani, aai=aai, ddh=ddh, anib=anib_pairs(ctx), clusters=clusters, groups=groups, interps=interps,
                 singles=singles, novel=novel, member=member, reclass=reclass, mode=mode, ing=ing, og=og,
-                bib=bib, desc=desc, lit=lit, gpubs=gpubs, ginfo=ginfo, r16=r16)
+                bib=bib, desc=desc, lit=lit, phys=phys, gpubs=gpubs, ginfo=ginfo, r16=r16)
 
 
 def label_md(D, i, novel_style=False):
@@ -2544,6 +3188,33 @@ def rank_16S(ctx, D, focal):
 #  Tableaux (format du modèle IJSEM)
 # ---------------------------------------------------------------------
 
+def ncbi_report_cached(ctx, acc):
+    """Rapport NCBI Datasets d'un assemblage (annotation PGAP, CheckM, niveau), mis en cache dans 00_Infos/ncbi_reports."""
+    acc = str(acc or "")
+    if not re.match(r"^GC[AF]_\d+", acc):
+        return {}
+    d = ctx.p("infos", "ncbi_reports")
+    d.mkdir(exist_ok=True)
+    f = d / f"{acc}.json"
+    if not f.exists():
+        try:
+            hdr = {"api-key": ctx.api_key} if ctx.api_key else {}
+            js = http_get(ctx, f"{NCBI_DS}/genome/accession/{acc}/dataset_report", headers=hdr).json()
+            f.write_text(json.dumps(js))
+        except Exception as e:
+            log.debug(f"[NCBI] rapport {acc} : {e}")
+            return {}
+    js = json.loads(f.read_text())
+    reps = js.get("reports") or []
+    if not reps:
+        return {}
+    s = summarise_report(reps[0])
+    gc_ = reps[0].get("annotation_info", {}).get("stats", {}).get("gene_counts", {})
+    s["pseudogenes"] = gc_.get("pseudogene", "")
+    s["noncoding"] = gc_.get("non_coding", "")
+    return s
+
+
 def table1_rows(ctx, D, order):
     """Tableau 1 : caractéristiques des gènes 16S et des génomes."""
     rows = []
@@ -2557,7 +3228,12 @@ def table1_rows(ctx, D, order):
             gc = st.get("gc", r.get("gc", ""))
             acc16, len16 = "pending", (str(len(seq)) if seq is not None else "n.d.")
             asm, level = "pending", "Contig"
-            genes, comp, cont = "n.d.", "n.d.", "n.d."
+            genes = "n.d."
+            Q = qc_load(ctx).get(i) or {}
+            comp = fnum(Q.get("completeness"), 2) if Q.get("completeness") is not None else "n.d."
+            cont = fnum(Q.get("contamination"), 2) if Q.get("contamination") is not None else "n.d."
+            faa = ctx.p("qc", "proteins", f"{i}.faa")
+            cds = f"{n_proteins(faa)}†" if faa.exists() else "n.d."
         else:
             size, gc = r.get("size_bp", ""), r.get("gc", "")
             if str(size) in ("", "nan") or str(gc) in ("", "nan"):
@@ -2566,22 +3242,36 @@ def table1_rows(ctx, D, order):
             acc16 = r.get("acc_16S", "") or "n.d."
             len16 = (x.get("len_deposit", "") if len(x) else "") or "n.d."
             asm, level = r["assembly"], (r.get("level", "") if str(r.get("level", "")) not in ("", "nan") else "n.d.")
-            genes = r.get("genes", "") if str(r.get("genes", "")) not in ("", "nan") else "n.d."
-            comp, cont = fnum(r.get("checkm_completeness", ""), 2), fnum(r.get("checkm_contamination", ""), 2)
+            rep_ = ncbi_report_cached(ctx, r["assembly"])
+            pick = lambda k: (r.get(k, "") if str(r.get(k, "")) not in ("", "nan") else rep_.get(k, ""))
+            level = level if level != "n.d." else (rep_.get("level") or "n.d.")
+            genes = pick("genes") or "n.d."
+            cds = pick("cds") or "n.d."
+            comp, cont = fnum(pick("checkm_completeness"), 2), fnum(pick("checkm_contamination"), 2)
+            Q = qc_load(ctx).get(i) or {}
+            if comp in ("", "–", "nan") and Q.get("completeness") is not None:
+                comp = fnum(Q["completeness"], 2) + "‡"
+            if cont in ("", "–", "nan") and Q.get("contamination") is not None:
+                cont = fnum(Q["contamination"], 2) + "‡"
+            faa = ctx.p("qc", "proteins", f"{i}.faa")
+            if cds == "n.d." and faa.exists():
+                cds = f"{n_proteins(faa)}†"
+            if str(size) in ("", "nan"):
+                size, gc = rep_.get("size_bp", size), rep_.get("gc", gc)
         try:
             size_mb = fnum(float(size) / 1e6, 1)
         except (TypeError, ValueError):
             size_mb = "n.d."
         rows.append([label_md(D, i, novel_style=True), acc16, len16, accession_genome({"assembly": asm, "role": r["role"]}) if asm != "pending" else "pending",
-                     size_mb, level, fnum(gc, 1), str(genes).replace(".0", ""), comp, cont])
+                     size_mb, level, fnum(gc, 1), str(genes).replace(".0", ""), str(cds).replace(".0", ""), comp, cont])
         rows[-1] = [("n.d." if x in ("–", "", "nan") else x) for x in rows[-1]]
     return rows
 
 
-TABLE1_TOP = [("Species", 1), ("16S rRNA gene sequences", 2), ("Genomic features", 7)]
-TABLE1_SUB = ["Species", "Accession number", "Length (bp)", "GenBank assembly accession", "Size (Mb)", "Assembly level",
-              "GC %", "Genes", "Completeness (%)\\*", "Contamination (%)\\*"]
-TABLE1_W = [7.8, 2.0, 1.5, 3.0, 1.25, 2.25, 1.25, 1.25, 2.25, 2.5]
+TABLE1_TOP = [("Species", 1), ("16S rRNA gene sequences", 2), ("Genomic features", 8)]
+TABLE1_SUB = ["Species", "Accession number", "Length (bp)", "Assembly accession", "Size (Mb)", "Assembly level",
+              "GC %", "Genes", "CDSs", "Completeness (%)\\*", "Contamination (%)\\*"]
+TABLE1_W = [7.0, 1.9, 1.4, 2.9, 1.2, 2.1, 1.1, 1.2, 1.2, 2.1, 2.3]
 
 
 def table4_block(D, focal, others, og):
@@ -2597,7 +3287,8 @@ def table4_block(D, focal, others, og):
                 row += ["–", "–", "–"]
                 continue
             a_ = ani_pair(D["ani"], f, j)
-            row += [ddh_txt(D["ddh"], f, j), fnum(a_, 1) if not pd.isna(a_) else "<75", fnum(aai_pair(D["aai"], f, j), 1)]
+            mark = "†" if tuple(sorted((f, j))) in D.get("anib", set()) else ""
+            row += [ddh_txt(D["ddh"], f, j), (fnum(a_, 1) + mark) if not pd.isna(a_) else "<75", fnum(aai_pair(D["aai"], f, j), 1)]
         rows.append(row)
     return top, sub, rows
 
@@ -2637,6 +3328,57 @@ def traits_table(ctx, D, cols, rows_keys, rb=None, add_gc=False):
             row.append(fnum(gc, 1))
         body.append(row)
     return head, body
+
+
+PHYS_ORDER = [("Nitrate", 0), ("Urease", 0), ("H2S", 0), ("Indole", 0), ("Hydrolysis of", 2), ("Acid from", 3), ("Utilization of", 4)]
+
+
+def phys_rank(k):
+    for pre, r in PHYS_ORDER:
+        if k.startswith(pre):
+            return (r, k.lower())
+    return (1, k.lower())   # activités enzymatiques (API ZYM, etc.)
+
+
+def phys_table(ctx, D, cols, rb=None, only_diff=False, max_rows=None):
+    """Tous les caractères physiologiques/biochimiques extraits des descriptions originales (et amendées) des espèces
+    comparées. only_diff=True : seulement les caractères dont l'état diffère entre au moins deux souches renseignées."""
+    ph = D.get("phys")
+    if ph is None or not len(ph):
+        return None
+    sp_of = {i: D["g"].loc[i, "species"] for i in cols}
+    sub = ph[ph["Species"].isin(sp_of.values())]
+    if not len(sub):
+        return None
+    val = {(r["Species"], r["Characteristic"]): r["Value"] for _, r in sub.iterrows()}
+    chars = sorted(set(sub["Characteristic"]), key=phys_rank)
+    head = ["Characteristic"]
+    for i in cols:
+        r = D["g"].loc[i]
+        lab = label_md(D, i, novel_style=True)
+        if r["role"] != "user" and rb is not None:
+            k = D["desc"].get(r["species"], "")
+            c = rb.cite(k) if k else ""
+            lab += (f" {c}" if c else "")
+        head.append(lab)
+    body = []
+    for c in chars:
+        row = [c]
+        known = []
+        for i in cols:
+            if D["g"].loc[i, "role"] == "user":
+                row.append(TBC)
+            else:
+                v = val.get((sp_of[i], c), "")
+                row.append(v or "ND")
+                if v:
+                    known.append(v)
+        if only_diff and len(set(known)) < 2:
+            continue
+        body.append(row)
+    if max_rows:
+        body = body[:max_rows]
+    return (head, body) if body else None
 
 
 def add_rich(par, text, bold_all=False, size=None, italic_species=False, species_names=None, italic_all=False):
@@ -2817,39 +3559,49 @@ def table_plan(ctx, D, rb=None):
                 t4.append(table4_block(D, focal[k:k + 2], ranked_by_ani(D, focal[k:k + 2])[:nmax], D["og"]))
     cmp_cols = (focal + others[:3]) if mode in ("novel", "member") else (focal or others[:4])
     t2 = traits_table(ctx, D, cmp_cols, TRAIT_ROWS_PHENO, rb, add_gc=True)
+    pd_ = phys_table(ctx, D, cmp_cols, rb, only_diff=True, max_rows=int(ctx.cfg.get("table2_max_phys", 25)))
+    if pd_:
+        gc_row = t2[1][-1]
+        t2 = (t2[0], t2[1][:-1] + pd_[1] + [gc_row])
+    t_phys_all = phys_table(ctx, D, cmp_cols, rb)
     t3 = traits_table(ctx, D, cmp_cols, TRAIT_ROWS_CHEMO, rb)
-    return dict(focal=focal, others=others, t1=t1, t2=t2, t3=t3, t4=t4, cmp_cols=cmp_cols)
+    return dict(focal=focal, others=others, t1=t1, t2=t2, t3=t3, t4=t4, cmp_cols=cmp_cols, t_phys_all=t_phys_all)
 
 
-def table_captions(D, plan):
+def table_captions(D, plan, ctx=None):
     mode, focal = D["mode"], plan["focal"]
     genus = f"*{D['g'].loc[D['ing'][0], 'species'].split()[0]}*" if D["ing"] else "*Genus*"
     fl = label_md(D, focal[0], novel_style=True) if focal else ""
     og = label_md(D, D["og"][0]) if D["og"] else ""
-    c1 = ("Characteristics of the 16S rRNA genes and the genome sequences used in this study",
-          ["\\*Quality analysis (CheckM) as reported by NCBI for GenBank assemblies [checkm]. "
-           "n.d., not determined; pending, accession number to be assigned after deposition in GenBank."])
+    c1 = ("16S rRNA gene and genome sequence features of the strains analysed",
+          ["\\*Quality analysis (CheckM) as reported by NCBI for public assemblies [checkm]; for the genome(s) of this study, "
+           "values from the genome quality control (CheckM2 or bac120 marker estimate). Genes and CDSs from the NCBI Prokaryotic "
+           "Genome Annotation Pipeline (PGAP) annotation of each assembly; † CDSs predicted with Prodigal (genome not yet "
+           "annotated by PGAP); ‡ value from the genome quality control of this study (not reported by NCBI). n.d., not "
+           "determined; pending, accession number to be assigned after deposition in GenBank."])
     if mode == "novel":
         c2 = f"Differential characteristics of strain {fl} and the type strains of the nearest recognized species of the genus {genus}"
         c3 = f"Differential chemotaxonomic characteristics of strain {fl} in comparison with the closely related type strains"
-        c4 = f"dDDH, ANI and AAI values (%) for pairwise comparisons of strain {fl} and the type strains of the genus {genus}"
+        c4 = f"Overall genome relatedness (dDDH, ANI, AAI; %) of strain {fl} with the type strains of {genus} species"
     elif mode == "reclass":
         c2 = f"Differential characteristics of the type strains of the species of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
-        c4 = f"dDDH, ANI and AAI values (%) for pairwise comparisons between the type strains studied and the type strains of the genus {genus}"
+        c4 = f"Overall genome relatedness (dDDH, ANI, AAI; %) between the type strains studied and their closest relatives in the genus {genus}"
     else:
         c2 = f"Characteristics of the type strains of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
-        c4 = f"dDDH, ANI and AAI values (%) for pairwise comparisons of strain {fl} and the type strains of the genus {genus}"
+        c4 = f"Overall genome relatedness (dDDH, ANI, AAI; %) of strain {fl} with the type strains of {genus} species"
     n2 = ("Data for the reference type strains were extracted automatically from the original species descriptions "
           "(reference given after each name) [VERIFY against the original articles]; data for the strain(s) of this "
-          "study are to be completed. +, positive; −, negative; ND, no data available. G+C contents were calculated "
-          "from the genome sequences.")
+          "study are to be completed. +, positive; −, negative; w, weakly positive; v, variable; ND, no data available. "
+          "G+C contents were calculated from the genome sequences.")
     n3 = ("Data for the reference type strains were extracted automatically from the original species descriptions "
           "[VERIFY against the original articles]. ND, no data available.")
-    n4 = ["\\* Formula d4 is independent of genome length and is thus robust against the use of incomplete draft genomes.",
+    n4 = ["\\* dDDH from GGDC formula d4, which does not depend on genome length and is therefore suited to draft genomes.",
           (f"\\*\\* {og} was used as an outgroup." if og else ""),
-          "<75, ANI below the detection limit of FastANI (distantly related genomes)."]
+          ("† ANIb value (BLASTN; Goris et al. 2007), computed for genome pairs below the detection limit of "
+           f"{'skani' if (ctx is not None and ani_tool_used(ctx) == 'skani') else 'FastANI'}." if D.get("anib") else
+           "<75, ANI below the detection limit of FastANI (distantly related genomes).")]
     if not D["ddh"]:
         n4.append("n.d., not determined (TYGS results not yet imported) [TO BE COMPLETED: dDDH values from TYGS].")
     return dict(c1=c1, c2=(c2, [n2]), c3=(c3, [n3]), c4=(c4, [x for x in n4 if x]))
@@ -2860,7 +3612,7 @@ def step_tables(ctx):
     gt = D["gt"]
     out = ctx.d["tab"]
     plan = table_plan(ctx, D)
-    cap = table_captions(D, plan)
+    cap = table_captions(D, plan, ctx)
     from docx import Document
     doc = Document(str(Path(__file__).with_name("ijsem_template.docx"))) if Path(__file__).with_name("ijsem_template.docx").exists() else Document()
     doc.core_properties.author = ""
@@ -2888,6 +3640,16 @@ def step_tables(ctx):
     with pd.ExcelWriter(out / "Differential_characteristics.xlsx") as xw:
         xlsx_table(xw, "Table 2 phenotypic", None, *plan["t2"])
         xlsx_table(xw, "Table 3 chemotaxonomic", None, *plan["t3"])
+        if plan.get("t_phys_all"):
+            xlsx_table(xw, "All physiological traits", None, *plan["t_phys_all"])
+        ph = D.get("phys")
+        if ph is not None and len(ph):
+            refs = ph[ph["Species"].isin([D["g"].loc[i, "species"] for i in plan["cmp_cols"]])]
+            refs = refs[["Species", "Reference"]].drop_duplicates()
+            refs.to_excel(xw, sheet_name="References", index=False)
+            pd.DataFrame({"Note": ["+, positive; −, negative; w, weakly positive; v, variable; ND, no data in the original "
+                                   "(or emended) description. Values were text-mined from the species descriptions and MUST "
+                                   "be checked against the articles listed in the sheet References."]}).to_excel(xw, sheet_name="README", index=False)
     # matrices complètes
     ani, aai, ddh = D["ani"], D["aai"], D["ddh"]
     lab = {i: plain(label_md(D, i)) for i in gt["id"]}
@@ -2950,6 +3712,8 @@ def tool_versions(ctx):
     v = {
         "FastANI": tool_version(["fastANI", "--version"]),
         "FastAAI": pipv("FastAAI"),
+        "skani": tool_version(["skani", "--version"]) if which("skani") else pipv("pyskani"),
+        "BLAST+": tool_version(["blastn", "-version"]),
         "DIAMOND": tool_version(["diamond", "version"]),
         "MUSCLE": re.sub(r"\.(linux|osx|win)\w*$", "", tool_version(["muscle", "-version"])),
         "IQ-TREE": tool_version([which("iqtree2", "iqtree", "iqtree3") or "iqtree", "--version"]),
@@ -3008,7 +3772,18 @@ def methods_references(ctx, v, methods=None):
         ("16S rRNA gene extraction from genomes", "barrnap", v.get("barrnap", "?"), "--kingdom bac; full-length copies", "barrnap", "rrna16s"),
         ("16S rRNA gene pairwise similarity", "Biopython PairwiseAligner", v.get("Biopython", "?"), "global alignment; identity over overlapping positions", "biopython", "rrna16s"),
         ("Literature search", "Europe PMC REST API + Unpaywall", "online", f"max {ctx.cfg.get('max_articles', 400)} references; open-access PDFs", "europepmc", "articles"),
-        ("ANI", "FastANI", v.get("FastANI", "?"), "k-mer 16; fragment length 3000 bp; minimum fraction 0.2; reciprocal values averaged", "fastani", "ani"),
+        *([("Genome quality", "CheckM2 / NCBI CheckM / bac120 marker estimate (HMMER)", v.get("HMMER", "?"),
+            f"completeness ≥{qc_th(ctx, 'completeness_min'):g}%, contamination ≤{qc_th(ctx, 'contamination_max'):g}%; duplicate genomes flagged",
+            "mimag", "qc")] if ctx.p("qc", "qc_genomes.json").exists() else []),
+        (("ANI", "skani", v.get("skani", "?"), "default parameters; ANI reliable above ~82%", "skani", "ani")
+         if ani_tool_used(ctx) == "skani" else
+         ("ANI", "FastANI", v.get("FastANI", "?"), "k-mer 16; fragment length 3000 bp; minimum fraction 0.2; reciprocal values averaged", "fastani", "ani")),
+        *([("ANIb (pairs below the ANI tool's detection limit)", "BLAST+ blastn", v.get("BLAST+", "?"),
+            "1,020-nt fragments; -xdrop_gap_final 150, -penalty -1, -reward 1; hits ≥30% identity over ≥70% of the fragment",
+            "goris2007", "ani")] if anib_pairs(ctx) else []),
+        *([("POCPu (genus delineation)", "DIAMOND blastp --very-sensitive", v.get("DIAMOND", "?"),
+            "e-value <1e-5; identity >40%; alignment >50% of the query protein; unique matches only", "pocpu", "pocp")]
+          if (pocp_load(ctx).get("queries") or {}) else []),
         ("AAI (estimation)", "FastAAI", v.get("FastAAI", "?"), "universal single-copy protein tetramers", "fastaai", "ani"),
         ("AAI (exact, values > 90%)", "DIAMOND (reciprocal best hits)", v.get("DIAMOND", "?"), "blastp; identity ≥30%; alignment ≥70% of the shorter protein", "diamond", "ani"),
         ("Gene prediction for AAI/core genome", "Prodigal", v.get("Prodigal", "?"), "default (single genome mode)", "prodigal", "ani"),
@@ -3287,7 +4062,7 @@ def core_caption(ctx, D, rb, who, G, og_md):
     cs = core_saved(ctx)
     n = cs.get("n_genes") or "[n]"
     app = f"FastTree2 (JTT+CAT) {rb.cite('fasttree2')}" if cs["tree_app"] == "fasttree" else f"IQ-TREE 2 {rb.cite('iqtree2')}"
-    head = {"sm": f"Maximum-likelihood core-genes phylogenomic tree. The phylogeny is built from the concatenated alignment of {n} core proteins",
+    head = {"sm": f"Phylogenomic tree (maximum likelihood) of the concatenated alignment of {n} conserved core proteins",
             "st": f"Core-genes species tree (supertree) summarising {n} maximum-likelihood gene trees",
             "cs": f"Majority-rule consensus of {n} maximum-likelihood core-gene trees"}[cs["tree"]]
     sup = ("Numbers at the nodes are ASTRAL local posterior probabilities." if cs["tree"] == "st" else
@@ -3296,9 +4071,316 @@ def core_caption(ctx, D, rb, who, G, og_md):
            "Numbers at the nodes are SH-like local support values.")
     tail = (f" Bar, {scale_of(ctx, 'Fig4_core_genome_bac120')} substitutions per amino acid position." if cs["tree"] == "sm" else "")
     return (f"{head} ({cs['hmm']} marker set) inferred with EasyCGTree {rb.cite('easycgtree')} and {app}"
-            + (" and ASTRAL " + rb.cite('astral_w') if cs['tree'] == 'st' else "") + f". This illustrates the evolutionary "
-            f"relationship between {who} and all type species of the genus {G}. {sup} {og_md} was used as an outgroup. "
-            f"GenBank assembly accession numbers are given in parentheses.{tail}")
+            + (" and ASTRAL " + rb.cite('astral_w') if cs['tree'] == 'st' else "") + f", including {who} and the type strains of "
+            f"{G} species. {sup} Outgroup, {og_md}; assembly accessions follow strain designations.{tail}")
+
+
+# =====================================================================
+#  Numérotation des figures / tableaux / matériel supplémentaire par ordre de citation
+# =====================================================================
+NUM_TOK = re.compile(r"⟦(F|SF|T|ST|DS):([a-z0-9_]+)⟧")
+NUM_DEFAULT = {"F": ["gbdp", "heat", "ml16", "core", "chem"],
+               "SF": ["nj16", "mp16", "tlc", "chemdot"],
+               "T": ["t1", "t2", "t3", "t4"],
+               "ST": ["s16", "s2orig", "physall", "chemmark", "chemdisc"],
+               "DS": ["genomes", "aln16", "chemmat"]}
+NUM_PREFIX = {"F": "", "T": "", "SF": "S", "ST": "S", "DS": "S"}
+FIG_FILES = {("F", "gbdp"): "Fig1_GBDP_TYGS", ("F", "heat"): "Fig2_Heatmap_ANI_AAI", ("F", "ml16"): "Fig3_16S_ML",
+             ("F", "core"): "Fig4_core_genome_bac120", ("SF", "nj16"): "FigS1_16S_NJ", ("SF", "mp16"): "FigS2_16S_MP"}
+
+
+def numbering_from_texts(texts, extra=()):
+    """Numéros attribués dans l'ordre de première citation (texts = paragraphes du corps, dans l'ordre de lecture) ;
+    les éléments jamais cités prennent les numéros suivants, dans l'ordre de `extra` puis l'ordre par défaut."""
+    order = {c: [] for c in NUM_DEFAULT}
+    for s in list(texts) + list(extra):
+        for m in NUM_TOK.finditer(s or ""):
+            if m.group(2) not in order[m.group(1)]:
+                order[m.group(1)].append(m.group(2))
+    mp = {}
+    for c, seq in order.items():
+        seq = seq + [k for k in NUM_DEFAULT[c] if k not in seq]
+        for n, k in enumerate(seq, 1):
+            mp[f"{c}:{k}"] = f"{NUM_PREFIX[c]}{n}"
+    return mp
+
+
+def num_sub(s, mp):
+    return NUM_TOK.sub(lambda m: mp.get(f"{m.group(1)}:{m.group(2)}", "?"), s)
+
+
+def _doc_paragraphs_all(doc):
+    yield from doc.paragraphs
+    for tb in doc.tables:
+        for row in tb.rows:
+            for c in row.cells:
+                yield from c.paragraphs
+
+
+def apply_numbering(doc, stop_marker="Figure captions", mp=None):
+    """Remplace les jetons ⟦X:clé⟧ par les numéros (ordre de citation dans le corps du texte) et remet dans l'ordre
+    les légendes et les blocs de tableaux. Renvoie le dictionnaire de numérotation."""
+    if mp is None:
+        body, caps, inside = [], [], True
+        for p in doc.paragraphs:
+            if p.text.strip() == stop_marker:
+                inside = False
+            (body if inside else caps).append(p.text)
+        mp = numbering_from_texts(body, caps)
+    for p in _doc_paragraphs_all(doc):
+        if "⟦" in p.text:
+            for r in p.runs:
+                if "⟦" in r.text:
+                    r.text = num_sub(r.text, mp)
+            if "⟦" in p.text:   # jeton coupé entre deux runs : on recolle le texte dans le premier run
+                txt = num_sub(p.text, mp)
+                for r in p.runs[1:]:
+                    r.text = ""
+                p.runs[0].text = txt
+    _reorder_captions(doc)
+    tord = [mp.get(f"T:{k}") for k in NUM_DEFAULT["T"]]
+    if tord != sorted(tord, key=lambda x: int(re.sub(r"\D", "", x) or 0)):
+        log.warning(f"[Article] Tableaux principaux cités dans un ordre différent de leur placement : {tord} — vérifier l'ordre des tableaux")
+    return mp
+
+
+def _lab_key(text):
+    m = re.match(r"^(Fig\.|Table|Dataset)\s+(S?)(\d+)([a-z]?)", text.strip())
+    if not m:
+        return None
+    kind = {"Fig.": 0, "Table": 1, "Dataset": 2}[m.group(1)]
+    return (kind, int(m.group(3)), m.group(4))
+
+
+def _reorder_captions(doc):
+    """Dans chaque suite continue de légendes (« Fig. n … », « Table Sn … »), trie par numéro.
+    Un paragraphe-image qui précède immédiatement sa légende la suit dans le déplacement."""
+    body = doc.element.body
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    kids = list(body)
+    i = 0
+    while i < len(kids):
+        groups = []
+        j = i
+        while j < len(kids):
+            el = kids[j]
+            if el.tag != W + "p":
+                break
+            txt = "".join(x.text or "" for x in el.iter(W + "t"))
+            has_img = el.find(".//" + W + "drawing") is not None
+            if has_img and j + 1 < len(kids) and kids[j + 1].tag == W + "p" and \
+                    _lab_key("".join(x.text or "" for x in kids[j + 1].iter(W + "t"))):
+                k = _lab_key("".join(x.text or "" for x in kids[j + 1].iter(W + "t")))
+                groups.append((k, [el, kids[j + 1]]))
+                j += 2
+                continue
+            k = _lab_key(txt)
+            if not k or not txt.startswith(("Fig.", "Dataset", "Table S")):
+                break
+            groups.append((k, [el]))
+            j += 1
+        if len(groups) > 1:
+            anchor = kids[i - 1] if i > 0 else None
+            for _, els in groups:
+                for el in els:
+                    body.remove(el)
+            ordered = [el for _, els in sorted(groups, key=lambda x: x[0]) for el in els]
+            pos = list(body).index(anchor) + 1 if anchor is not None else 0
+            for el in ordered:
+                body.insert(pos, el)
+                pos += 1
+            kids = list(body)
+            i = i + sum(len(e) for _, e in groups)
+        else:
+            i = max(j, i + 1)
+
+
+def dataset_s1_genomes(ctx, D, out):
+    """Dataset S1 : génomes utilisés (accession, niveau d'assemblage, taille, contigs, N50, G+C, complétude, contamination)."""
+    Q = qc_load(ctx)
+    rows = []
+    for i in list(D["ing"]) + [u for u in D["gt"].loc[D["gt"].role == "user", "id"] if u not in D["ing"]] + list(D["og"]):
+        r = D["g"].loc[i]
+        q = Q.get(i) or {}
+        rep_ = ncbi_report_cached(ctx, r.get("assembly", "")) if r["role"] != "user" else {}
+        rows.append({"Taxon": plain(label_md(D, i, novel_style=True)), "Role": {"user": "strain of this study", "outgroup": "outgroup"}.get(r["role"], "type strain"),
+                     "Assembly accession": r.get("assembly", "") if r["role"] != "user" else "pending",
+                     "Assembly level": r.get("level", "") or rep_.get("level", ""),
+                     "Size (bp)": q.get("size_bp", r.get("size_bp", "")), "Contigs": q.get("contigs", ""), "N50 (bp)": q.get("n50", ""),
+                     "G+C (mol%)": q.get("gc", r.get("gc", "")), "Genes (PGAP)": rep_.get("genes", ""), "CDSs (PGAP)": rep_.get("cds", ""),
+                     "Completeness (%)": q.get("completeness", r.get("checkm_completeness", "")),
+                     "Contamination (%)": q.get("contamination", r.get("checkm_contamination", "")),
+                     "Quality method": q.get("qc_method", ""), "QC status": q.get("status", "")})
+    pd.DataFrame(rows).to_excel(out, index=False)
+    return out
+
+
+def supplementary_docx(ctx, D, rb, mp, title, authors, affiliations, corresp, scaps, extra_tables, ds_caps):
+    """Supplementary_material.docx au format du modèle (titre, auteurs, affiliations, figures avec image + légende,
+    tableaux avec légende et note, légendes des datasets)."""
+    from docx import Document
+    from docx.shared import Pt, Inches
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    doc = Document()
+    st = doc.styles["Normal"]
+    st.font.name = "Times New Roman"
+    st.font.size = Pt(12)
+
+    def P(text, bold=False, size=None, align=WD_ALIGN_PARAGRAPH.JUSTIFY, style="Normal"):
+        p = doc.add_paragraph(style=style)
+        add_rich(p, num_sub(text, mp), bold_all=bold, size=size)
+        p.alignment = align
+        p.paragraph_format.line_spacing = 2.0 if style == "Normal" else None
+        return p
+    P(f"Supplementary material for: {plain(num_sub(title, mp)) if '*' not in title else num_sub(title, mp)}", bold=True)
+    P(authors)
+    doc.add_heading("Author affiliations", level=2)
+    for a in affiliations:
+        a = str(a)
+        P(re.sub(r"^(\d+)\s*[:.]?\s*", r"\1 : ", a))
+    doc.add_heading("Corresponding author", level=2)
+    P(corresp)
+    figs = [(lab, txt, f) for lab, txt, f in scaps]
+    if figs:
+        doc.add_heading("Supplementary figures", level=2)
+        for lab, txt, f in sorted(figs, key=lambda x: _lab_key(num_sub(x[0], mp)) or (9, 99, "")):
+            if f is not None and Path(f).exists():
+                pic = doc.add_paragraph()
+                pic.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                pic.add_run().add_picture(str(f), width=Inches(6.0))
+            p = doc.add_paragraph()
+            add_rich(p, num_sub(lab, mp) + ". ", bold_all=True)
+            add_rich(p, num_sub(txt, mp))
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p.paragraph_format.line_spacing = 2.0
+    if extra_tables:
+        doc.add_heading("Supplementary tables", level=2)
+        for lab, cap, head, rows, note in sorted(extra_tables, key=lambda x: _lab_key(num_sub(x[0], mp)) or (9, 99, "")):
+            p = doc.add_paragraph()
+            add_rich(p, num_sub(lab, mp) + ". ", bold_all=True)
+            add_rich(p, num_sub(cap, mp))
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            if not head:
+                continue
+            tb = doc.add_table(rows=1, cols=len(head))
+            tb.style = "Table Grid"
+            for k, h in enumerate(head):
+                c = tb.rows[0].cells[k]
+                c.paragraphs[0].text = ""
+                add_rich(c.paragraphs[0], h, bold_all=True, size=9)
+            for row in rows:
+                cells = tb.add_row().cells
+                for k, v_ in enumerate(row):
+                    add_rich(cells[k].paragraphs[0], "" if v_ is None else str(v_), size=8)
+            from docx.shared import Cm
+            first = 3.0 if len(head) > 4 else 5.0
+            wd = [first] + [max(1.2, (16.5 - first) / max(len(head) - 1, 1))] * (len(head) - 1)
+            tb.autofit = False
+            for j, col in enumerate(tb.columns):
+                col.width = Cm(wd[j])
+            for row in tb.rows:
+                for j, c in enumerate(row.cells):
+                    c.width = Cm(wd[j])
+                    for par_ in c.paragraphs:
+                        par_.paragraph_format.line_spacing = 1.0
+            if note:
+                P("Note. " + note, size=10)
+    if ds_caps:
+        labs = [num_sub(l, mp) for l, _ in ds_caps]
+        doc.add_heading("Legends for " + (andjoin(labs).replace("Dataset ", "") and "Datasets " + andjoin([x.replace("Dataset ", "") for x in labs]) if len(labs) > 1 else labs[0]), level=2)
+        for lab, txt in sorted(ds_caps, key=lambda x: _lab_key(num_sub(x[0], mp)) or (9, 99, "")):
+            p = doc.add_paragraph()
+            add_rich(p, num_sub(lab, mp) + ". ", bold_all=True)
+            add_rich(p, num_sub(txt, mp))
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    out = ctx.p("article", "Supplementary_material.docx")
+    doc.save(out)
+    return out
+
+
+# =====================================================================
+#  CONTRÔLE DE SIMILARITÉ (anti-plagiat) du manuscrit généré
+# =====================================================================
+SIM_N = 8
+
+
+def _sim_words(t):
+    t = t.replace("\u00ad", "")
+    t = re.sub(r"-\s*\n\s*", "", t)
+    t = re.sub(r"\[[\d,\s–-]+\]", " ", t)
+    t = re.sub(r"\([A-Z][^()]{0,60}\d{4}[a-z]?\)", " ", t)
+    return re.findall(r"[a-z0-9%.+]+", t.lower())
+
+
+def _sim_hash(gram):
+    return int.from_bytes(hashlib.blake2b(" ".join(gram).encode(), digest_size=4).digest(), "little")
+
+
+def sim_shingles(text):
+    w = _sim_words(text)
+    return [_sim_hash(w[i:i + SIM_N]) for i in range(len(w) - SIM_N + 1)]
+
+
+def similarity_check(ctx, docx_path):
+    """Compare le texte du manuscrit (hors références) à un corpus d'articles de taxonomie : les articles modèles fournis
+    par le labo (empreintes non réversibles, reference_shingles.npy, livré avec le script) et les textes des articles du
+    genre téléchargés dans 03_Articles/text. Signale les paragraphes qui reprennent des suites de 8 mots identiques."""
+    import numpy as np
+    from docx import Document
+    corpus = {}
+    ref = Path(__file__).with_name("reference_shingles.npz")
+    if ref.exists():
+        z = np.load(ref, allow_pickle=False)
+        for k in z.files:
+            corpus[f"model article {k}"] = set(z[k].tolist())
+    for f in sorted(ctx.p("articles", "text").glob("*.txt")) if ctx.p("articles", "text").exists() else []:
+        try:
+            corpus[f.stem] = set(sim_shingles(f.read_text(errors="ignore")))
+        except Exception:
+            pass
+    if not corpus:
+        return None
+    d = Document(str(docx_path))
+    rows, tot, hit = [], 0, 0
+    prev = ""
+    for p in d.paragraphs:
+        txt = p.text.strip()
+        if txt in ("References",) or p.style.name == "Bibliography":
+            break
+        skip = prev == "Abbreviations"
+        prev = txt or prev
+        if len(txt.split()) < 10 or skip:
+            continue
+        sh = sim_shingles(txt)
+        if not sh:
+            continue
+        src = defaultdict(int)
+        h = 0
+        for s in sh:
+            found = [k for k, v in corpus.items() if s in v]
+            if found:
+                h += 1
+                for k in found:
+                    src[k] += 1
+        tot += len(sh)
+        hit += h
+        if h:
+            best = max(src.items(), key=lambda x: x[1])[0]
+            rows.append({"Overlap (%)": round(100 * h / len(sh), 1), "Main source": best, "Paragraph": txt[:400]})
+    glob_ = round(100 * hit / tot, 1) if tot else 0.0
+    out = ctx.p("article", "Similarity_report.xlsx")
+    df = pd.DataFrame(rows).sort_values("Overlap (%)", ascending=False) if rows else pd.DataFrame(columns=["Overlap (%)", "Main source", "Paragraph"])
+    with pd.ExcelWriter(out) as xw:
+        pd.DataFrame({"Item": ["Text compared (8-word sequences)", "Sequences also found in the corpus (%)", "Corpus",
+                               "Note"],
+                      "Value": [tot, glob_, f"{len(corpus)} articles (model articles of the lab + open-access articles of the genus)",
+                                "Paragraphs above 15% should be reworded before submission; references, standard method names "
+                                "and nomenclature (names, authorities) inevitably overlap."]}).to_excel(xw, sheet_name="Summary", index=False)
+        df.to_excel(xw, sheet_name="Paragraphs", index=False)
+    log.info(f"[Similarité] {glob_} % des suites de 8 mots du manuscrit (hors références) se retrouvent dans le corpus "
+             f"({len(corpus)} articles) ; {int((df['Overlap (%)'] > 15).sum()) if len(df) else 0} paragraphe(s) > 15 % "
+             f"-> 08_Article_IJSEM/{out.name}")
+    return glob_
 
 
 def step_article(ctx):
@@ -3308,9 +4390,10 @@ def step_article(ctx):
     v = tool_versions(ctx)
     D = taxo_data(ctx)
     g, gt, mode = D["g"], D["gt"], D["mode"]
-    rb = RefBook(D["bib"])
+    J = journal_cfg(ctx)
+    rb = RefBook(D["bib"], J["cite"], J["reflist"])
     plan = table_plan(ctx, D, rb=None)
-    cap = table_captions(D, plan)
+    cap = table_captions(D, plan, ctx)
     th = ctx.th
     today = dt.date.today()
     genus_name = g.loc[D["ing"][0], "species"].split()[0] if D["ing"] else ctx.name
@@ -3323,6 +4406,12 @@ def step_article(ctx):
     ncore = ctx.p("fig", "core_genome_nb_genes.txt").read_text().strip() if ctx.p("fig", "core_genome_nb_genes.txt").exists() else "120"
     bs = int(cfg.get("bootstrap", 1000))
     epithet = str(cfg.get("new_species_epithet", "") or "").strip() or "[epithet]"
+    _vseed = safe_id(ctx.name) + str(cfg.get("text_variant_seed", ""))
+
+    def V(key, *vs):
+        """Formulations originales interchangeables : le choix dépend du taxon (et de text_variant_seed), si bien que
+        deux manuscrits produits par l'outil ne reprennent pas les mêmes phrases."""
+        return vs[int(hashlib.md5((_vseed + key).encode()).hexdigest(), 16) % len(vs)]
     tmpl = Path(__file__).with_name("ijsem_template.docx")
     doc = Document(str(tmpl)) if tmpl.exists() else Document()
     doc.core_properties.author = ""
@@ -3351,7 +4440,12 @@ def step_article(ctx):
     # ---------------- noms
     fl = label_md(D, f0, novel_style=True) if f0 else ""
     fstrain = g.loc[f0, "strain2"] if f0 is not None else ""
-    newsp = f"*{genus_name} {epithet}* sp. nov." if mode == "novel" else ""
+    new_genus = str(cfg.get("new_genus_name", "") or "").strip()
+    if mode == "novel" and not new_genus and f0 is not None and any(c.get("id") == f0 and (c.get("verdict") or {}).get("code") == "novel_genus" for c in coherence_load(ctx)):
+        log.warning("[Article] Le rapport de cohérence indique un genre nouveau probable : indiquez new_genus_name pour rédiger "
+                    "« gen. nov., sp. nov. »")
+    sp_genus = new_genus or genus_name
+    newsp = (f"*{sp_genus} {epithet}* " + ("gen. nov., sp. nov." if new_genus else "sp. nov.")) if mode == "novel" else ""
     nov_md = f"strain {fl}" if mode == "novel" else ""
 
     def full(i):
@@ -3409,6 +4503,21 @@ def step_article(ctx):
             f"Genome-based reclassification of several species of the genus {G}"
     else:
         title = f"Genome-based taxonomic analysis of the genus {G} {tbc('title')}"
+    # transferts de genre demandés (cfg transfers) : comb. nov. / gen. nov. (ICNP Règles 27, 33a, 34a, 41a)
+    TR = []
+    for tr in (cfg.get("transfers") or []):
+        if not isinstance(tr, dict) or not tr.get("species") or not tr.get("to_genus"):
+            continue
+        hit_ = [i for i in g.index if g.loc[i, "species"].lower() == str(tr["species"]).strip().lower()]
+        if not hit_:
+            log.warning(f"[Article] Transfert demandé pour {tr['species']} : espèce absente de l'analyse, ignoré")
+            continue
+        TR.append(dict(i=hit_[0], to=str(tr["to_genus"]).strip(), new_genus=bool(tr.get("new_genus")),
+                       epithet=str(tr.get("epithet", "") or "").strip()))
+    new_gen_names = sorted({x["to"] for x in TR if x["new_genus"]})
+    if TR and mode != "novel":
+        title = (title if mode == "reclass" else f"Genome-based reclassification within the genus {G}") + \
+            (", with the proposal of " + andjoin([f"*{n_}* gen. nov." for n_ in new_gen_names]) if new_gen_names else "")
     P(title, style="Article title")
     P(cfg.get("authors", tbc("authors, e.g. Name1,2 • Name2,3")), style="Normal")
     P("Author affiliation", style="Normal", bold=True)
@@ -3423,16 +4532,21 @@ def step_article(ctx):
     kw_txt = ", ".join(kw) + "."
     P(kw_txt.replace(f"{genus_name} {epithet} sp. nov.", newsp) if mode == "novel" else kw_txt.replace(genus_name, G, 1), style="Normal")
     P("Abbreviations", bold=True)
-    P("dDDH, digital DNA–DNA hybridization; ANI, average nucleotide identity; AAI, average amino acid identity; "
+    P("AAI, average amino acid identity; ANI, average nucleotide identity; dDDH, digital DNA–DNA hybridization; "
       "GBDP, Genome BLAST Distance Phylogeny; GGDC, Genome-to-Genome Distance Calculator; LPSN, List of Prokaryotic "
-      "names with Standing in Nomenclature; ML, maximum-likelihood; MP, maximum-parsimony; NJ, neighbour-joining; "
-      "OGRI, overall genome relatedness indices; TYGS, Type (Strain) Genome Server.")
+      "names with Standing in Nomenclature; ML, maximum likelihood; MP, maximum parsimony; NJ, neighbour joining; "
+      "OGRI, overall genome relatedness indices; POCPu, percentage of conserved proteins (unique matches); TYGS, "
+      "Type (Strain) Genome Server.")
     P("Accession numbers", bold=True)
     if mode == "novel":
-        P(f"The GenBank accession number for the 16S rRNA gene sequence of strain {fl} is {tbc('16S accession')} and its draft "
-          f"genome was deposited in GenBank under the accession number {tbc('genome accession')}.")
+        P(V("acc", f"Strain {fl}: 16S rRNA gene, GenBank {tbc('16S accession')}; draft genome, GenBank {tbc('genome accession')}.",
+            f"The 16S rRNA gene and draft genome sequences of strain {fl} are available from GenBank under accession numbers "
+            f"{tbc('16S accession')} and {tbc('genome accession')}, respectively.",
+            f"Sequences obtained for strain {fl} have been deposited in GenBank ({tbc('16S accession')}, 16S rRNA gene; "
+            f"{tbc('genome accession')}, whole genome)."))
     else:
-        P("The GenBank accession numbers of the 16S rRNA gene and genome sequences analysed in this study are listed in Table 1.")
+        P(V("acc2", "Accession numbers of every 16S rRNA gene and genome sequence used here are given in Table ⟦T:t1⟧.",
+            "All sequences analysed are public; their GenBank accession numbers appear in Table ⟦T:t1⟧."))
     H2("ORCID identifiers")
     P(cfg.get("orcid", "") or f"16-digit ORCID of the authors: {tbc('ORCID')}", style="Normal")
 
@@ -3441,18 +4555,36 @@ def step_article(ctx):
     if mode == "novel":
         top16 = rk16[0] if rk16 else None
         s, gc, _ = gstats(f0)
-        abs_ = (f"A novel {tbc('bacterium')}, designated {fl}, was isolated from {tbc('isolation source and location')} and its "
-                f"taxonomic position was determined by a genome-based polyphasic approach. ")
+        abs_ = V("abs1", f"Strain {fl}, a {tbc('bacterium: Gram reaction, shape')} recovered from {tbc('isolation source and location')}, "
+                         f"was characterised by combining genome sequence analyses with phenotypic and chemotaxonomic data. ",
+                 f"The taxonomic position of strain {fl}, obtained from {tbc('isolation source and location')}, was examined "
+                 f"with a polyphasic strategy centred on whole-genome comparisons. ",
+                 f"We report the characterisation of strain {fl}, a {tbc('bacterium: Gram reaction, shape')} isolated from "
+                 f"{tbc('isolation source and location')}, using genomic, phenotypic and chemotaxonomic methods. ")
         if top16:
-            abs_ += (f"Phylogenetic analysis of the 16S rRNA gene sequence revealed that strain {fl} belonged to the genus {G} "
-                     f"and showed the highest sequence similarity to {short(top16[0])} ({top16[1]:.2f}%). ")
-        abs_ += ("Comparative genomic analysis based on digital DNA–DNA hybridization (dDDH), average nucleotide identity "
-                 "(ANI) and average amino acid identity (AAI) showed values below the recommended species cut-off thresholds "
-                 f"of 70% (dDDH) and 95–96% (ANI and AAI), suggesting that strain {fl} represents a novel species. "
-                 f"{tbc('main phenotypic and chemotaxonomic features: cell-wall diamino acid, polar lipids, menaquinones, major fatty acids')}. "
-                 f"The genome size of strain {fl} was estimated to be {fnum(s / 1e6, 1)} Mbp, with a G+C content of {fnum(gc, 1)}%. "
-                 f"Based on these findings, strain {fl} is proposed as a representative of a novel species within the genus {G}, "
-                 f"named {newsp} The type strain is {fl} (= {tbc('culture collection numbers')}). ")
+            abs_ += V("abs2", f"Its 16S rRNA gene sequence placed it in the genus {G}, closest to {short(top16[0])} "
+                              f"({top16[1]:.2f}% similarity). ",
+                      f"On the basis of 16S rRNA gene sequences, the strain fell within the genus {G}; its nearest neighbour "
+                      f"was {short(top16[0])}, with {top16[1]:.2f}% sequence similarity. ",
+                      f"16S rRNA gene sequence comparisons assigned the strain to {G} (highest similarity, {top16[1]:.2f}%, with "
+                      f"{short(top16[0])}). ")
+        abs_ += V("abs3", f"Digital DNA–DNA hybridization (dDDH), average nucleotide identity (ANI) and average amino acid identity "
+                          f"(AAI) values between strain {fl} and the type strains of {G} species all fell short of the "
+                          f"thresholds used for species delineation (70% for dDDH; 95–96% for ANI and AAI). ",
+                  f"None of the overall genome relatedness indices computed against the type strains of the genus (dDDH, ANI, AAI) "
+                  f"reached the species boundaries of 70% (dDDH) and 95–96% (ANI, AAI). ",
+                  f"Genome relatedness to every recognised {G} species stayed below the species cut-offs, whether measured by "
+                  f"dDDH (<70%), ANI or AAI (<95–96%). ")
+        abs_ += (f"{tbc('main phenotypic and chemotaxonomic features: cell-wall diamino acid, polar lipids, menaquinones, major fatty acids')}. "
+                 + V("abs4", f"The draft genome is {fnum(s / 1e6, 1)} Mbp long, with a DNA G+C content of {fnum(gc, 1)} mol%. ",
+                     f"Its genome ({fnum(s / 1e6, 1)} Mbp) has a G+C content of {fnum(gc, 1)} mol%. ",
+                     f"Genome size and DNA G+C content were {fnum(s / 1e6, 1)} Mbp and {fnum(gc, 1)} mol%, respectively. ")
+                 + V("abs5", f"We therefore propose that strain {fl} represents a novel species, {newsp}, with {fl} "
+                             f"(= {tbc('culture collection numbers')}) as the type strain.",
+                     f"Strain {fl} is consequently described as the type strain (= {tbc('culture collection numbers')}) of a new "
+                     f"species, for which the name {newsp} is proposed.",
+                     f"These data support the description of a new species, {newsp}; the type strain is {fl} "
+                     f"(= {tbc('culture collection numbers')})."))
     elif mode == "reclass":
         sent = []
         for r in D["reclass"]:
@@ -3461,13 +4593,25 @@ def step_article(ctx):
                         + (f"a dDDH value of {r['dDDH_txt']}%, " if r["dDDH"] is not None else "")
                         + f"ANI of {r['ANI']:.1f}% and AAI of {fnum(r['AAI'], 1)}%"
                         + (f", and 16S rRNA gene sequence similarity of {r['r16'][0]:.2f}%" if r["r16"] else ""))
-        abs_ = (f"The taxonomic relationships among the type strains of the genus {G} were re-evaluated using a genome-based "
-                f"approach combining digital DNA–DNA hybridization (dDDH), average nucleotide identity (ANI), average amino "
-                f"acid identity (AAI), 16S rRNA gene phylogenies and core-genome phylogenomics. Pairwise comparisons showed "
-                f"that " + "; ".join(sent) + ", values above the recommended species cut-off thresholds of 70% (dDDH) and "
-                f"95–96% (ANI and AAI). These results were supported by the 16S rRNA gene and phylogenomic trees. On the basis "
-                f"of the priority of publication, we propose the reclassification of "
-                + "; ".join(f"{full(r['junior'])} as a later heterotypic synonym of {full(r['senior'])}" for r in D["reclass"]) + ".")
+        abs_ = (V("rabs1", f"Type-strain genome sequences now available for the genus {G} were used to revisit species limits in the genus, "
+                           f"combining overall genome relatedness indices with 16S rRNA gene and core-genome phylogenies. ",
+                  f"We re-examined the species of the genus {G} with genome-scale data: digital DNA–DNA hybridization (dDDH), "
+                  f"average nucleotide identity (ANI), average amino acid identity (AAI), and phylogenies of the 16S rRNA gene "
+                  f"and of conserved core genes. ",
+                  f"Species boundaries within {G} were reassessed from the genome sequences of the type strains, using "
+                  f"dDDH, ANI, AAI and phylogenetic reconstructions based on 16S rRNA genes and core genes. ")
+                + V("rabs2", "Pairwise comparisons showed that ", "The analyses revealed that ", "Among all pairs compared, ")
+                + "; ".join(sent)
+                + V("rabs3", ", all above the cut-offs for species delineation (70% dDDH; 95–96% ANI and AAI). ",
+                    ", values that exceed the species thresholds of 70% (dDDH) and 95–96% (ANI, AAI). ",
+                    ", well beyond the 70% (dDDH) and 95–96% (ANI, AAI) boundaries used to separate species. ")
+                + V("rabs4", "Both strains clustered together in every tree, 16S rRNA gene-based and phylogenomic. ",
+                    "The phylogenetic reconstructions placed them in a single clade. ",
+                    "This conclusion was consistent with the 16S rRNA gene and core-genome trees. ")
+                + V("rabs5", "Following the principle of priority, we propose ", "In application of the priority rule, we propose ",
+                    "According to the priority of publication, we propose ")
+                + "; ".join(f"that {full(r['junior'])} be regarded as a later heterotypic synonym of {full(r['senior'])}"
+                            for r in D["reclass"]) + ".")
         if not D["ddh"]:
             abs_ += f" {tbc('dDDH values from TYGS')}"
     else:
@@ -3483,6 +4627,7 @@ def step_article(ctx):
     gi = D["ginfo"].iloc[0] if len(D["ginfo"]) else {}
     parent = f"a member of the family *{str(gi.get('parent_slug', '')).capitalize()}*" if gi is not None and gi.get("parent_kind") == "family" else ""
     auth = str(gi.get("genus_full", "") or "").replace(genus_name, "").strip() if gi is not None else ""
+    auth = re.sub(r"\bcorrig\.\s*", "", auth).strip()
     auth_txt = re.sub(r"\s+(\d{4})$", r" (\1)", auth) if auth else tbc("authors (year)")
     gp = D["gpubs"]
     prop_key = gp.loc[gp.kind == "proposal", "key"].tolist() if len(gp) else []
@@ -3493,7 +4638,10 @@ def step_article(ctx):
     for k_, (_, e) in enumerate(em.iterrows()):
         if not e["key"] and e["citation"]:
             rb.extra[f"emend_{k_}"] = lpsn_citation_fix(e["citation"])
-    intro = f"The genus {G}" + (f", {parent}," if parent else "") + f" was proposed by {auth_txt} {rb.cite(*prop_key)}".rstrip()
+    fam = f" in the family *{str(gi.get('parent_slug', '')).capitalize()}*" if parent else ""
+    intro = V("intro1", f"The genus {G}" + (f", {parent}," if parent else "") + f" was proposed by {auth_txt} {rb.cite(*prop_key)}".rstrip(),
+              f"{G} was established{fam} by {auth_txt} {rb.cite(*prop_key)}".rstrip(),
+              f"First described by {auth_txt} {rb.cite(*prop_key)}".rstrip() + f", the genus {G}" + (f" belongs to the family *{str(gi.get('parent_slug', '')).capitalize()}*" if parent else " is the subject of this study"))
     if len(em):
         cites = []
         for k_, (_, e) in enumerate(em.iterrows()):
@@ -3505,16 +4653,27 @@ def step_article(ctx):
     n_sp = len(sp_tab[sp_tab["genus"] == genus_name]) if "genus" in sp_tab else len(sp_tab)
     ts = str(gi.get("type_species_slug", "") or "") if gi is not None else ""
     ts_name = ts.replace("-", " ").capitalize() if ts else ""
-    intro += (f". To date, this genus contains {n_sp} species with validly published names"
-              + (f", including {md_species(ts_name)} as the type species" if ts_name else "")
-              + f", according to the List of Prokaryotic Names with Standing in Nomenclature (LPSN) {rb.cite('lpsn')} "
-              f"(https://lpsn.dsmz.de/genus/{genus_name.lower()}, {today.day} {today.strftime('%B %Y')}). ")
+    lpsn_ref = f"(https://lpsn.dsmz.de/genus/{genus_name.lower()}, accessed {today.day} {today.strftime('%B %Y')})"
+    intro += V("intro2",
+               f". To date, this genus contains {n_sp} species with validly published names"
+               + (f", including {md_species(ts_name)} as the type species" if ts_name else "")
+               + f", according to the List of Prokaryotic Names with Standing in Nomenclature (LPSN) {rb.cite('lpsn')} {lpsn_ref}. ",
+               f". The List of Prokaryotic Names with Standing in Nomenclature (LPSN) {rb.cite('lpsn')} currently records {n_sp} "
+               f"species with validly published names in the genus" + (f", {md_species(ts_name)} being the type species" if ts_name else "")
+               + f" {lpsn_ref}. ",
+               f". At the time of writing, {n_sp} species with validly published names were listed for {G} in the LPSN "
+               f"{rb.cite('lpsn')} {lpsn_ref}" + (f"; the type species is {md_species(ts_name)}" if ts_name else "") + ". ")
     intro += habitat_sentence(D, rb, G) + " " + chemo_sentence(D, rb)
     P(intro)
     if mode == "novel":
-        P(f"In continuation of our previous investigations {tbc('context of the study')}, strain {fl} was isolated from "
-          f"{tbc('sample and location')}. A taxono-genomic approach was applied to assess the taxonomic status of strain "
-          f"{fl}, which was found to represent a novel species within the genus {G}.")
+        P(V("intro3", f"During {tbc('context of the study: survey, habitat, aim')}, strain {fl} was recovered from {tbc('sample and location')}. "
+                      f"Here we describe its characterisation by genome-based and phenotypic methods, which shows that it belongs "
+                      f"to a species of {G} not yet described.",
+            f"As part of {tbc('context of the study: survey, habitat, aim')}, we obtained strain {fl} from {tbc('sample and location')}. "
+            f"Genome sequencing and a polyphasic characterisation, reported here, indicate that it represents a new species "
+            f"of the genus {G}.",
+            f"Strain {fl} was isolated from {tbc('sample and location')} in the course of {tbc('context of the study: survey, habitat, aim')}. "
+            f"This study establishes its taxonomic position and proposes it as the type strain of a novel {G} species."))
     elif mode == "reclass":
         txt = []
         for r in D["reclass"]:
@@ -3523,10 +4682,17 @@ def step_article(ctx):
                 src = D["lit"].loc[g.loc[i, "species"], "Isolation source"] if (len(D["lit"]) and g.loc[i, "species"] in D["lit"].index) else ""
                 txt.append(f"{full(i)} was described on the basis of strain {Tm(g.loc[i, 'strain2'])}"
                            + (f", isolated from {src}" if src else "") + (f" {rb.cite(k)}" if k else f" {tbc('reference')}"))
-        P("; ".join(dict.fromkeys(txt)) + f". Genome-based analyses using overall genome relatedness indices (OGRI) are now "
-          f"routinely used to circumscribe prokaryotic species {rb.cite('chun2018', 'riesco2024')}. In the present study, the "
-          f"taxonomic relationships between these type strains were re-evaluated using dDDH, ANI, AAI, 16S rRNA gene "
-          f"phylogenies and core-genome phylogenomics.")
+        P("; ".join(dict.fromkeys(txt)) + ". "
+          + V("intro4", f"Overall genome relatedness indices (OGRI) have become the reference criteria for delineating prokaryotic "
+                        f"species {rb.cite('chun2018', 'riesco2024')}, and the type-strain genomes now available allow these early "
+                        f"descriptions to be tested. Here, we compared these type strains using dDDH, ANI, AAI and phylogenies "
+                        f"of the 16S rRNA gene and core genes.",
+              f"Since species are now delimited primarily with genome relatedness indices {rb.cite('chun2018', 'riesco2024')}, "
+              f"we revisited the relationship between these type strains with dDDH, ANI and AAI, supported by 16S rRNA gene "
+              f"and core-genome phylogenies.",
+              f"With the genome sequences of both type strains now public, their relationship can be assessed with the "
+              f"overall genome relatedness indices recommended for species delineation {rb.cite('chun2018', 'riesco2024')}. "
+              f"This study reports such a comparison, together with 16S rRNA gene and phylogenomic analyses."))
     else:
         P(f"{tbc('aim of the study')}")
 
@@ -3544,28 +4710,46 @@ def step_article(ctx):
           f"{'were' if len(plan['others'][:2]) > 1 else 'was'} studied in parallel. {tbc('physiological tests: carbon and nitrogen sources, degradation tests, enzymatic activities, growth at different temperatures, pH values and NaCl concentrations')}.",
           style="Normal")
         H2("Chemotaxonomic analysis")
-        P(f"[TO BE ADAPTED] Comparative chemotaxonomic analyses of {tbc('whole-cell sugars, polar lipids, menaquinones and fatty acid profiles')} "
-          f"were performed for strain {fl} and its close phylogenomic neighbour, {short(closest) if closest else tbc('reference strain')}. "
-          f"Biomass was obtained by cultivating these strains in {tbc('medium and conditions')}. The fatty acids were prepared "
-          f"according to the standard MIDI protocol {rb.cite('sasser1990')}. The isomeric form of diaminopimelic acid in the "
-          f"peptidoglycan was determined by the methods of Schleifer and Kandler (1972) {rb.cite('schleifer1972')}. The polar "
-          f"lipids were extracted and separated by two-dimensional thin-layer chromatography according to Minnikin et al. (1984) "
-          f"{rb.cite('minnikin1984')}, and specific spray reagents were used to detect defined functional groups {rb.cite('tindall2007')}. "
-          f"{tbc('menaquinone analysis')}.", style="Normal")
+        ref_ch = short(closest) if closest else tbc('reference strain')
+        P("[TO BE ADAPTED] " + V("chm", f"Strain {fl} and its closest phylogenomic relative, {ref_ch}, were grown side by side in "
+                                        f"{tbc('medium and conditions')} to provide biomass for chemotaxonomy. Cellular fatty acids "
+                                        f"were extracted, methylated and identified with the MIDI Sherlock system {rb.cite('sasser1990')}; "
+                                        f"the diamino acid of the peptidoglycan was identified as described previously "
+                                        f"{rb.cite('schleifer1972')}; polar lipids were resolved by two-dimensional thin-layer "
+                                        f"chromatography {rb.cite('minnikin1984')} and revealed with group-specific reagents "
+                                        f"{rb.cite('tindall2007')}.",
+                                 f"For chemotaxonomic comparisons, biomass of strain {fl} and of {ref_ch} was harvested after growth "
+                                 f"in {tbc('medium and conditions')}. Fatty acid methyl esters were analysed following the MIDI "
+                                 f"procedure {rb.cite('sasser1990')}, the peptidoglycan diamino acid was determined from whole-cell "
+                                 f"hydrolysates {rb.cite('schleifer1972')}, and polar lipids were separated by two-dimensional TLC "
+                                 f"{rb.cite('minnikin1984')} before detection with specific spray reagents {rb.cite('tindall2007')}.")
+          + f" {tbc('menaquinone analysis and whole-cell sugars')}.", style="Normal")
     else:
-        H2("Genome and 16S rRNA gene sequence data")
-        P(f"The list of species of the genus {G} with validly published and correct names was retrieved from the LPSN "
-          f"{rb.cite('lpsn')} on {step_date(ctx, 'lpsn')}. Genome assemblies of the type strains were downloaded from the NCBI "
-          f"GenBank database (type-material assemblies only) using the NCBI Datasets API {rb.cite('ncbi_datasets')}; when several "
-          f"assemblies were available for a type strain, the assembly with the highest assembly level and contiguity was "
-          f"retained. The 16S rRNA gene sequences of the type strains were retrieved from GenBank using the accession numbers "
-          f"given in the LPSN, and full-length 16S rRNA gene copies were extracted from each genome assembly with barrnap "
-          f"v{v.get('barrnap', '?')} {rb.cite('barrnap')} to check the authenticity of the genome sequences. Accession numbers "
-          f"are listed in Table 1.", style="Paragraph")
         H2("Phenotypic and chemotaxonomic data")
         P(f"Phenotypic and chemotaxonomic data of the type strains were compiled from the original species descriptions "
-          f"(Tables 2 and 3). [VERIFY: values were extracted automatically and must be checked against the original articles]",
+          f"(Tables ⟦T:t2⟧ and ⟦T:t3⟧). [VERIFY: values were extracted automatically and must be checked against the original articles]",
           style="Paragraph")
+    # ---- jeu de génomes et cohérence 16S déposée / génome (Table S1 du modèle)
+    asm_db = "RefSeq" if str(cfg.get("assembly_source", "genbank")).lower() == "refseq" else "GenBank"
+    og_why = ("chosen by the authors" if str(cfg.get("outgroup", "auto")).strip().lower() not in ("", "auto")
+              else "selected automatically as a type strain of a closely related genus, excluding endosymbionts and "
+                   "reduced genomes")
+    H2("Genome dataset and 16S rRNA gene sequence consistency")
+    P(f"The species of the genus {G} with validly published and correct names were taken from the LPSN {rb.cite('lpsn')} "
+      f"on {step_date(ctx, 'lpsn')}. For every type strain, the assemblies labelled as type material in NCBI {asm_db} were "
+      f"retrieved through the NCBI Datasets API {rb.cite('ncbi_datasets')} on {step_date(ctx, 'genomes')}; where a strain had "
+      f"more than one assembly, the most complete one (highest assembly level, then fewest contigs and largest N50) was kept. "
+      f"{og_md} served as the outgroup ({og_why}). Accessions, assembly levels, sizes and quality values of all genomes are "
+      f"given in Dataset ⟦DS:genomes⟧, and gene and CDS counts were taken from the NCBI PGAP annotation of each assembly "
+      f"(Table ⟦T:t1⟧).", style="Paragraph")
+    P(f"Before any genome-based comparison, each assembly was checked against the strain it is attributed to. The 16S rRNA "
+      f"gene sequence deposited in GenBank for each type strain (the PCR-derived sequence cited in the LPSN or, when none was "
+      f"cited, the deposit located in the NCBI Nucleotide database by strain designation) was compared with every 16S rRNA "
+      f"gene copy recovered in silico from the corresponding assembly with barrnap v{v.get('barrnap', '?')} "
+      f"{rb.cite('barrnap')}. Each copy was aligned with the deposit using MUSCLE v{v.get('MUSCLE', '?')} {rb.cite('muscle5')} "
+      f"and identity was computed over the span shared by both sequences. The best- and the worst-matching copies are both "
+      f"reported, so that a divergent or contaminating copy cannot be hidden by a well-matching one (Table ⟦ST:s16⟧); "
+      f"identities below {float(cfg.get('s16_consistency_min', 99.0)):g}% were flagged for inspection.", style="Paragraph")
     H2("16S rRNA gene phylogeny")
     src16 = ctx.p("rrna", "16S_sequence_sources.tsv")
     src16 = pd.read_csv(src16, sep="\t", dtype=str).fillna("") if src16.exists() else pd.DataFrame()
@@ -3594,7 +4778,7 @@ def step_article(ctx):
           f"(see 16S_sequence_sources).", style="Paragraph")
     P(f"The phylogenetic relationships {('of strain ' + fl + ' with') if mode == 'novel' else 'among'} the type strains of the "
       f"genus {G} were studied based on 16S rRNA gene sequences. Sequences were aligned with MUSCLE v{v.get('MUSCLE', '?')} "
-      f"{rb.cite('muscle5')}. Phylogenetic analysis was performed using the maximum-likelihood {rb.cite('felsenstein1981')}, "
+      f"{rb.cite('muscle5')} (alignment provided as Dataset ⟦DS:aln16⟧). Phylogenetic analysis was performed using the maximum-likelihood {rb.cite('felsenstein1981')}, "
       f"neighbour-joining {rb.cite('saitou1987')} and maximum-parsimony {rb.cite('fitch1971')} algorithms. The maximum-likelihood "
       f"tree was inferred with IQ-TREE v{v.get('IQ-TREE', '?')} {rb.cite('iqtree2')} under the best-fit model selected by "
       f"ModelFinder {rb.cite('modelfinder')}{(' (' + model + ')') if model else ''}, with branch supports estimated from {bs} "
@@ -3604,47 +4788,89 @@ def step_article(ctx):
       f"on {bs} replications {rb.cite('felsenstein1985')}. {og_md} was used as an outgroup.", style="Paragraph")
     H2("Genome sequencing and analysis ")
     if mode == "novel":
-        P(f"{tbc('genomic DNA extraction, sequencing platform, read length and coverage')}. The sequencing reads of strain {fl} "
-          f"were de novo assembled using {tbc('assembler and version')}. The quality (completeness and contamination rates) of "
-          f"the genome sequence and its annotation were determined via {tbc('PGAP / CheckM version')} {rb.cite('checkm')}.",
+        P(f"{tbc('genomic DNA extraction, sequencing platform, read length and coverage')}. "
+          + V("seq", f"Reads were assembled de novo with {tbc('assembler and version')}, and the assembly was annotated with the NCBI "
+                     f"Prokaryotic Genome Annotation Pipeline (PGAP); completeness and contamination were estimated with "
+                     f"{tbc('CheckM / CheckM2 version')} {rb.cite('checkm')}.",
+              f"A de novo assembly was produced with {tbc('assembler and version')}. Genome annotation relied on PGAP, and genome "
+              f"quality (completeness, contamination) was evaluated with {tbc('CheckM / CheckM2 version')} {rb.cite('checkm')}."),
           style="Paragraph")
-        P(f"Genome sequences of the type strains of the genus {G} were retrieved from the NCBI GenBank database (type-material "
-          f"assemblies only) using the NCBI Datasets API {rb.cite('ncbi_datasets')} on {step_date(ctx, 'genomes')}.", style="Paragraph")
-    P(f"To evaluate {('whether strain ' + fl + ' represents a new species') if mode == 'novel' else 'species boundaries'}, overall "
-      f"genome similarity was assessed through pairwise digital DNA–DNA hybridization (dDDH) values, calculated using the "
-      f"recommended settings of the Genome-to-Genome Distance Calculator (GGDC) on the TYGS server {rb.cite('ggdc2013', 'tygs2022')}; "
-      f"values obtained with formula d4 are reported. Average nucleotide identity (ANI) values were computed with FastANI "
-      f"v{v.get('FastANI', '?')} {rb.cite('fastani')}, and average amino acid identity (AAI) values with FastAAI "
-      f"v{v.get('FastAAI', '?')} {rb.cite('fastaai')}; for pairs above the FastAAI estimation range (>90%), AAI was calculated "
-      f"from reciprocal best hits obtained with DIAMOND v{v.get('DIAMOND', '?')} {rb.cite('diamond')} (identity ≥30%, alignment "
-      f"≥70% of the shorter protein) {rb.cite('konstantinidis2005')}. ANI and AAI values were displayed as a heatmap with rows "
-      f"ordered by hierarchical clustering (average linkage, Euclidean distance) of the ANI values, using SciPy "
-      f"v{v.get('SciPy', '?')} {rb.cite('scipy')} and Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}.",
+    P(V("ogri", f"Pairwise digital DNA–DNA hybridization (dDDH) values were obtained from the Genome-to-Genome Distance Calculator "
+                f"(GGDC) implemented in TYGS {rb.cite('ggdc2013', 'tygs2022')} with its recommended settings, and formula d4 values are "
+                f"reported. ",
+        f"Digital DNA–DNA hybridization (dDDH) was estimated with GGDC through the TYGS server {rb.cite('ggdc2013', 'tygs2022')} "
+        f"(recommended settings; formula d4 reported). ",
+        f"To test {('whether strain ' + fl + ' constitutes a separate species') if mode == 'novel' else 'species limits'}, dDDH "
+        f"values were calculated by the GGDC of TYGS {rb.cite('ggdc2013', 'tygs2022')}, using formula d4 under the recommended "
+        f"settings. ")
+      + f"ANI was computed with "
+      f"{('skani v' + str(v.get('skani', '?')) + ' ' + rb.cite('skani')) if ani_tool_used(ctx) == 'skani' else ('FastANI v' + str(v.get('FastANI', '?')) + ' ' + rb.cite('fastani'))}"
+      + (f"; for genome pairs below its detection limit, ANI was calculated with the ANIb method {rb.cite('goris2007')} "
+         f"using BLASTN v{v.get('BLAST+', '?')} {rb.cite('blast')} (1,020-nt fragments; hits with ≥30% identity over ≥70% of "
+         f"the fragment)" if anib_pairs(ctx) else "")
+      + f". AAI was estimated with FastAAI v{v.get('FastAAI', '?')} {rb.cite('fastaai')}; when the estimate exceeded 90% or "
+      f"disagreed with ANI, AAI was recomputed from reciprocal best hits found with DIAMOND v{v.get('DIAMOND', '?')} "
+      f"{rb.cite('diamond')} (≥30% identity over ≥70% of the shorter protein) {rb.cite('konstantinidis2005')}. "
+      + V("heat", f"Both indices were plotted as a heatmap whose rows follow an average-linkage clustering of ANI values (SciPy "
+                  f"v{v.get('SciPy', '?')} {rb.cite('scipy')}; Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}).",
+          f"A heatmap of ANI and AAI values, ordered by hierarchical clustering (average linkage) of the ANI matrix, was drawn "
+          f"with SciPy v{v.get('SciPy', '?')} {rb.cite('scipy')} and Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}."),
       style="Paragraph")
-    P(f"The phylogenomic tree was generated using FastME {rb.cite('fastme')} from the Genome BLAST Distance Phylogeny (GBDP) "
-      f"using the Type (Strain) Genome Server (TYGS) {rb.cite('tygs2019')}. The tree was rooted at the midpoint "
-      f"{rb.cite('farris1972')} and visualized with PhyD3 {rb.cite('phyd3')}. Branch supports were inferred from 100 "
-      f"pseudo-bootstrap replicates.")
+    if ctx.p("qc", "qc_genomes.json").exists():
+        Qm = {r.get("qc_method") for r in qc_load(ctx).values()}
+        P(f"Genome completeness and contamination were assessed "
+          + (f"with CheckM2 {rb.cite('checkm2')}" if "CheckM2" in Qm else
+             f"from the 120 bacterial single-copy marker genes {rb.cite('gtdb_bac120')} detected with HMMER v{v.get('HMMER', '?')} "
+             f"{rb.cite('hmmer')} using gathering thresholds (completeness = markers found; contamination = additional copies)")
+          + f"; values for public type-strain assemblies were taken from NCBI {rb.cite('checkm')}. Genomes were considered suitable "
+          f"for taxonomy with ≥{qc_th(ctx, 'completeness_min'):g}% completeness and ≤{qc_th(ctx, 'contamination_max'):g}% "
+          f"contamination {rb.cite('riesco2024', 'mimag')}.", style="Paragraph")
+    if (pocp_load(ctx).get("queries") or {}):
+        P(f"To assess genus-level relationships, the percentage of conserved proteins with unique matches (POCPu) "
+          f"{rb.cite('pocp', 'pocpu')} was calculated between the strain(s) under study and the {pocp_load(ctx).get('k', 5)} most "
+          f"closely related type strains (by AAI), and among these type strains, from DIAMOND v{v.get('DIAMOND', '?')} "
+          f"{rb.cite('diamond')} blastp searches in very-sensitive mode (e-value <1e-5, identity >40%, alignment over >50% of "
+          f"the query protein).", style="Paragraph")
+    P(V("gbdp", f"A whole-genome tree was obtained from the Type (Strain) Genome Server (TYGS) {rb.cite('tygs2019')}: intergenomic "
+                f"GBDP distances were turned into a FastME tree {rb.cite('fastme')}, supported by 100 pseudo-bootstrap "
+                f"replicates, rooted at its midpoint {rb.cite('farris1972')} and drawn with PhyD3 {rb.cite('phyd3')}.",
+        f"Genome BLAST Distance Phylogeny (GBDP) distances computed by TYGS {rb.cite('tygs2019')} served to infer a balanced "
+        f"minimum-evolution tree with FastME {rb.cite('fastme')}; branch support came from 100 pseudo-bootstrap replicates, "
+        f"and the midpoint-rooted tree {rb.cite('farris1972')} was displayed with PhyD3 {rb.cite('phyd3')}.",
+        f"The TYGS platform {rb.cite('tygs2019')} was also used for whole-genome phylogeny: FastME {rb.cite('fastme')} "
+        f"inferred the tree from GBDP distances, 100 pseudo-bootstrap replicates provided branch support, and the tree was "
+        f"midpoint-rooted {rb.cite('farris1972')} and visualised in PhyD3 {rb.cite('phyd3')}."))
     H2("Core genes-based phylogeny")
     P(core_methods_text(ctx, D, rb, v, fl if mode == "novel" else "", og_md), style="Normal")
     CH = chemo_load(ctx)
     CHT = chemo_texts(ctx, CH[0], CH[1], CH[2], rb) if CH else None
+    def chemo_tok(x):
+        return (x.replace("Fig. X", "Fig. ⟦F:chem⟧").replace("Fig. S1", "Fig. ⟦SF:chemdot⟧")
+                 .replace("Table S1", "Table ⟦ST:chemmark⟧").replace("Table S2", "Table ⟦ST:chemdisc⟧")
+                 .replace("Dataset S1", "Dataset ⟦DS:chemmat⟧"))
     if CHT:
+        CHT = {k: ([chemo_tok(x) for x in v_] if isinstance(v_, list) else v_) for k, v_ in CHT.items()}
         H2("In silico chemotaxonomic analysis")
-        figdot = "Fig. S4" if mode == "novel" else "Fig. S3"
+        figdot = "Fig. ⟦SF:chemdot⟧"
         for t_ in CHT["methods"]:
-            P(t_.replace("Fig. X", "Fig. 5").replace("Fig. S1", figdot), style="Paragraph")
+            P(t_.replace("Fig. X", "Fig. ⟦F:chem⟧").replace("Fig. S1", figdot), style="Paragraph")
 
     # =========================================================== RESULTS AND DISCUSSION
     H1("Results and discussion")
-    P(f"The present report assessed the taxonomic status of {('strain ' + fl) if mode == 'novel' else 'the type strains studied'} "
-      f"based on modern polyphasic taxonomic studies including {'phenotypic, chemotaxonomic, ' if mode == 'novel' else ''}"
-      f"phylogenetic and phylogenomic analyses.")
+    who_ = ('strain ' + fl) if mode == 'novel' else 'the type strains studied'
+    P(V("rd0", f"The results below place {who_} using {'phenotypic and chemotaxonomic data together with ' if mode == 'novel' else ''}"
+               f"16S rRNA gene phylogenies and whole-genome comparisons.",
+        f"The taxonomic position of {who_} was examined at several levels: {'phenotype, chemotaxonomy, ' if mode == 'novel' else ''}"
+        f"16S rRNA gene phylogeny and genome-based relatedness.",
+        f"Evidence from {'phenotypic, chemotaxonomic, ' if mode == 'novel' else ''}phylogenetic and phylogenomic analyses is "
+        f"presented in turn for {who_}."))
     sub("Morphological, physiological and chemotaxonomic characteristics")
     if mode == "novel":
         P(f"{tbc('morphology, growth on media, colour of colonies/mycelium, growth ranges (temperature, pH, NaCl) and main physiological features of strain ' + plain(fl))} "
-          f"Detailed physiological characteristics are provided in Table 2 and the species description.", style="Paragraph")
-        P(f"{tbc('chemotaxonomic characteristics: cell-wall diamino acid, whole-cell sugars, polar lipids (Fig. S3), major fatty acids (Table 3) and menaquinones')}")
+          f"Detailed physiological characteristics are provided in Table ⟦T:t2⟧ and the species description"
+          + ("; the complete set of characters reported for the reference type strains, with their sources, is given in "
+             "Table ⟦ST:physall⟧." if plan.get("t_phys_all") else "."), style="Paragraph")
+        P(f"{tbc('chemotaxonomic characteristics: cell-wall diamino acid, whole-cell sugars, polar lipids (Fig. ⟦SF:tlc⟧), major fatty acids (Table ⟦T:t3⟧) and menaquinones')}")
         refs_cmp = [i for i in plan["cmp_cols"] if g.loc[i, "role"] != "user"]
         if refs_cmp:
             bits = []
@@ -3660,7 +4886,7 @@ def step_article(ctx):
                                 f"{rb.cite(D['desc'].get(sp_, ''))}".strip())
             if bits:
                 P("For comparison, the original descriptions of the closest type strains report the following characteristics: "
-                  + "; ".join(bits) + " (Tables 2 and 3). [VERIFY]")
+                  + "; ".join(bits) + " (Tables ⟦T:t2⟧ and ⟦T:t3⟧). [VERIFY]")
     else:
         lines = []
         for i in plan["cmp_cols"]:
@@ -3672,19 +4898,45 @@ def step_article(ctx):
             if feats:
                 lines.append(f"{short(i)} — " + "; ".join(feats) + f" {rb.cite(D['desc'].get(sp_, ''))}".rstrip())
         P(("According to the original descriptions, the type strains studied share the following characteristics: "
-           + " | ".join(lines) + " (Tables 2 and 3). " if lines else "") + tbc("comparison and discussion of the phenotypic differences")
+           + " | ".join(lines) + " (Tables ⟦T:t2⟧ and ⟦T:t3⟧). " if lines else "") + tbc("comparison and discussion of the phenotypic differences")
           + " [VERIFY]", style="Paragraph")
+    s1f = ctx.p("rrna", "Table_S1_16S_deposit_vs_genome.tsv")
+    try:
+        S1 = pd.read_csv(s1f, sep="\t", dtype=str).fillna("") if s1f.exists() else table_s1_16S(ctx)
+    except Exception as e:
+        log.warning(f"[Article] Table S1 16S : {e}")
+        S1 = pd.DataFrame()
+    if len(S1):
+        sub("Genome dataset and 16S rRNA gene sequence consistency")
+        bi = S1["Best identity (%)"].astype(float)
+        thr = float(cfg.get("s16_consistency_min", 99.0))
+        low = S1[bi < thr]
+        txt = (f"For the {len(S1)} type strains with both a deposited 16S rRNA gene sequence and a genome assembly, the deposit "
+               f"matched the genome-extracted copies with best-copy identities of {bi.min():.2f}–{bi.max():.2f}% (median "
+               f"{bi.median():.2f}%; Table ⟦ST:s16⟧)")
+        if len(low):
+            txt += (". Lower values were obtained for " + andjoin([f"*{r['Species']}* {r['Strain']} ({r['Best identity (%)']}%)" for _, r in low.iterrows()])
+                    + f"; these assemblies were examined further before use {tbc('explain: misidentified deposit or genome, contamination, sequencing errors')}")
+        else:
+            txt += ", confirming that each assembly corresponds to the strain to which it is attributed"
+        P(txt + ".", style="Paragraph")
     sub("Phylogenetic characteristics")
     if mode in ("novel", "member") and f0:
         if rk16:
             a1 = rk16[0]
             follow = f", followed by {short(rk16[1][0])} ({rk16[1][1]:.2f}%)" if len(rk16) > 1 else ""
             last = rk16[1][1] if len(rk16) > 1 else a1[1]
-            P(f"The 16S rRNA gene sequence ({len(seq16) if seq16 is not None else '?'} bp; GenBank accession number "
-              f"{tbc('accession') if mode == 'novel' else (g.loc[f0, 'acc_16S'] or 'n.d.')}) of strain {fl} was obtained. "
-              f"Phylogenetic analysis based on the 16S rRNA gene sequence revealed that {fl} is closely related "
-              f"to members of the genus {G}, with the highest sequence similarity found with {short(a1[0])} ({a1[1]:.2f}%){follow}. "
-              f"All other type strains had lower than {last:.2f}% similarity.")
+            acc16 = tbc('accession') if mode == 'novel' else (g.loc[f0, 'acc_16S'] or 'n.d.')
+            L16 = len(seq16) if seq16 is not None else '?'
+            P(V("r16", f"Strain {fl} yielded a 16S rRNA gene sequence of {L16} bp (GenBank {acc16}). Compared with the type strains "
+                       f"of {G}, it was most similar to {short(a1[0])} ({a1[1]:.2f}%){follow}; similarities to the remaining "
+                       f"type strains did not exceed {last:.2f}%.",
+                f"The {L16}-bp 16S rRNA gene sequence of strain {fl} (GenBank {acc16}) placed it among members of {G}. "
+                f"The highest similarity was with {short(a1[0])} ({a1[1]:.2f}%){follow}, and all other type strains showed "
+                f"{last:.2f}% or less.",
+                f"Pairwise comparisons of the 16S rRNA gene sequence of strain {fl} ({L16} bp; GenBank {acc16}) identified "
+                f"{short(a1[0])} as its closest relative ({a1[1]:.2f}% similarity){follow}; values for the other {G} "
+                f"type strains were at most {last:.2f}%."))
         cp = clade_phrase(f0)
         p16 = [k for k in ("ML", "NJ", "MP") if k in cp]
         if p16:
@@ -3700,127 +4952,266 @@ def step_article(ctx):
                 except ValueError:
                     return str(x)
             sup = "; ".join(f"{k} {supfmt(cp[k][1])}" for k in p16 if cp[k][1])
-            P(f"Phylogenetic trees based on 16S rRNA gene sequences, using maximum-likelihood (Fig. 3), neighbour-joining "
-              f"(Fig. S1) and maximum-parsimony (Fig. S2) algorithms, indicated that strain {fl} "
-              + (f"was in the same clade as {nb_txt}" + (f" (supports {sup})" if sup else "") + " in all three trees."
-                 if same else f"clustered with {nb_txt} in the maximum-likelihood tree; the topology differed in the other "
-                              f"trees {tbc('discuss')}."))
+            trees_ = "the maximum-likelihood (Fig. ⟦F:ml16⟧), neighbour-joining (Fig. ⟦SF:nj16⟧) and maximum-parsimony (Fig. ⟦SF:mp16⟧) trees"
+            if same:
+                P(V("tree16", f"In {trees_}, strain {fl} grouped with {nb_txt}" + (f" (support: {sup})" if sup else "") + ".",
+                    f"The three 16S rRNA gene-based reconstructions agreed: strain {fl} fell in the clade containing {nb_txt} in "
+                    f"{trees_}" + (f" (support: {sup})" if sup else "") + ".",
+                    f"Whatever the treeing method, strain {fl} clustered with {nb_txt} (" + trees_.replace("the ", "", 1)
+                    + (f"; support: {sup}" if sup else "") + ")."))
+            else:
+                P(f"In the maximum-likelihood tree (Fig. ⟦F:ml16⟧), strain {fl} clustered with {nb_txt}, but its position changed "
+                  f"in the neighbour-joining and maximum-parsimony trees (Figs ⟦SF:nj16⟧ and ⟦SF:mp16⟧) {tbc('discuss')}.")
     else:
         for r in D["reclass"] + [r for res in D["interps"] for r in res if r["kind"] == "distinct"][:3]:
             ok = cluster_txt(ctx, r["senior"], r["junior"])
             s16 = f"Their 16S rRNA gene sequences shared {r['r16'][0]:.2f}% similarity. " if r["r16"] else ""
-            P(f"{s16}In the 16S rRNA gene trees (Fig. 3, Figs S1 and S2) and the core-genome tree (Fig. 4), "
-              f"{short(r['senior'])} and {short(r['junior'])} {ok}.")
+            P(f"{s16}" + V("rtree", f"In the 16S rRNA gene trees (Fig. ⟦F:ml16⟧, Figs ⟦SF:nj16⟧ and ⟦SF:mp16⟧) and the core-genome tree "
+                                   f"(Fig. ⟦F:core⟧), {short(r['senior'])} and {short(r['junior'])} {ok}.",
+                           f"Considering the three 16S rRNA gene trees (Fig. ⟦F:ml16⟧, Figs ⟦SF:nj16⟧ and ⟦SF:mp16⟧) together with "
+                           f"the core-genome phylogeny (Fig. ⟦F:core⟧), {short(r['senior'])} and {short(r['junior'])} {ok}."))
     sub("Genomic characteristics")
     if mode == "novel":
         s, gc, st = gstats(f0)
         auth16 = ""
         if f_src == "Sanger" and len(D["r16"]) and f0 in D["r16"].index and D["r16"].loc[f0, "identity_max"]:
-            auth16 = (f"The authenticity of strain {fl} was confirmed after comparing the 16S rRNA gene sequence derived from the "
-                      f"genomic sequence with that generated by PCR reaction ({D['r16'].loc[f0, 'identity_max']}% identity). ")
+            auth16 = V("auth16", f"The Sanger-derived 16S rRNA gene sequence of strain {fl} matched the copy recovered from its genome "
+                                 f"({D['r16'].loc[f0, 'identity_max']}% identity), confirming that the genome belongs to the strain studied. ",
+                       f"Identity between the PCR-amplified 16S rRNA gene and the genome-encoded copy reached "
+                       f"{D['r16'].loc[f0, 'identity_max']}%, which confirms the authenticity of the assembly. ")
         elif f_src != "Sanger":
             auth16 = f"{tbc('authenticity: comparison of the Sanger and genome-derived 16S rRNA gene sequences')} "
-        P(f"{auth16}After assembly, the "
-          f"genome of strain {fl} is approximately {fnum(s / 1e6, 1)} Mbp ({int(s):,} bp) in size"
+        P(f"{auth16}" + V("gsize", "The assembled genome of strain ", "The draft genome of strain ", "Assembly of the genome of strain ")
+          + f"{fl} " + V("gsize2", "comprises", "totals", "measures") + f" {fnum(s / 1e6, 1)} Mbp ({int(s):,} bp)"
           + (f", in {st.get('contigs')} contigs (N50 {fnum(st.get('n50', 0) / 1000, 1)} kb)" if st.get("contigs") else "")
-          + f", with a DNA G+C content of {fnum(gc, 1)}% (Table 1). The genome sequence of the strain had a completeness of "
-          f"{tbc('%')} and a contamination level of {tbc('%')}. These values are within the acceptable thresholds for taxonomy "
-          f"assignments, which are defined as ≥95% completeness with ≤5% contamination {rb.cite('checkm', 'riesco2024')} (Table 1). "
+          + f", with a DNA G+C content of {fnum(gc, 1)}% (Table ⟦T:t1⟧). "
+          + ((lambda Q: (f"Its estimated completeness is {fnum(Q['completeness'], 1)}% and its contamination "
+                         f"{fnum(Q['contamination'], 1)}% ("
+                         + ("CheckM2 " + rb.cite('checkm2') if Q.get('qc_method') == 'CheckM2' else
+                            "estimated from the 120 bacterial single-copy marker genes " + rb.cite('gtdb_bac120', 'hmmer') + " [VERIFY with CheckM2]")
+                         + "). " + ("These values are within" if Q['completeness'] >= 95 and Q['contamination'] <= 5 else
+                                    "[VERIFY: these values are outside]") + " ")
+              if Q and Q.get("completeness") is not None else
+              f"Its estimated completeness is {tbc('%')} and its contamination {tbc('%')}. These values are within ")
+             (qc_load(ctx).get(f0)))
+          + f"the limits recommended for genome-based taxonomy (≥95% completeness, ≤5% contamination) "
+          f"{rb.cite('checkm', 'riesco2024')} (Table ⟦T:t1⟧). "
           f"{tbc('number of genes, CDSs, pseudogenes, tRNA, rRNA and ncRNA genes (PGAP)')}")
         cp = clade_phrase(f0)
         ph = [k for k in ("GBDP", "core") if k in cp]
         nb = cp[ph[0]][0] if ph else []
         nb_txt = (andjoin([short(x) for x in nb[:2] if x in g.index]) + (f" and {len(nb) - 2} other type strains" if len(nb) > 2 else "")) if nb else ""
-        P(f"To clarify the phylogenetic position of strain {fl} further, whole-genome and core-genome phylogenomic analyses were "
-          f"performed using the GBDP and EasyCGTree approaches, respectively. In the phylogenomic trees (Fig. 1; Fig. 4), strain "
-          f"{fl} " + (f"formed a distinct subclade with {nb_txt}" + (" (Fig. 4 only; GBDP tree to be imported from TYGS)" if "GBDP" not in cp else "")
-                      if nb_txt else tbc("position in the phylogenomic trees")) + ". "
-          f"Overall genome relatedness indices (OGRI), on the other hand, are widely recognised as reliable criteria for the "
-          f"delineation of prokaryotic species {rb.cite('riesco2024')}. The dDDH, ANI and AAI values between the genome sequence of "
-          f"strain {fl} and all species of the genus {G} "
-          + (f"ranged from {rng(d_all)}, {rng(a_all)} and {rng(b_all)}, respectively, which is " if a_all else "are ")
-          + f"substantially lower than the established species delineation thresholds (70% for dDDH, 95–96% for ANI and 95% "
-          f"for AAI) {rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')}, which supported the distinct taxonomic status of "
-          f"strain {fl} (Table 4; Fig. 2)."
+        pos_ = ((f"grouped with {nb_txt}" + (" (Fig. ⟦F:core⟧; the GBDP tree is still to be imported from TYGS)" if "GBDP" not in cp else ""))
+                if nb_txt else tbc("position in the phylogenomic trees"))
+        P(V("phg", f"Whole-genome (GBDP; Fig. ⟦F:gbdp⟧) and core-genome (Fig. ⟦F:core⟧) phylogenies refined this picture: strain {fl} {pos_}. ",
+            f"At the genome scale, both the GBDP tree (Fig. ⟦F:gbdp⟧) and the core-gene tree (Fig. ⟦F:core⟧) showed that strain {fl} {pos_}. ",
+            f"Phylogenomic reconstructions confirmed the 16S rRNA gene results; in the GBDP (Fig. ⟦F:gbdp⟧) and core-genome "
+            f"(Fig. ⟦F:core⟧) trees, strain {fl} {pos_}. ")
+          + V("ogr", f"Between strain {fl} and the type strains of all {G} species, ",
+              f"Compared with every {G} type strain, strain {fl} gave ",
+              f"Against the type strains of the genus, ")
+          + (f"dDDH, ANI and AAI values of {rng(d_all)}, {rng(a_all)} and {rng(b_all)}, respectively, " if a_all else "dDDH, ANI and AAI values ")
+          + V("ogr2", f"well below the species boundaries (70% dDDH; 95–96% ANI; 95% AAI) {rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')} "
+                      f"(Table ⟦T:t4⟧; Fig. ⟦F:heat⟧).",
+              f"that remain under the thresholds accepted for species delineation (70%, 95–96% and 95%, respectively) "
+              f"{rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')} (Table ⟦T:t4⟧; Fig. ⟦F:heat⟧).")
           + ("" if D["ddh"] else f" {tbc('dDDH values from TYGS')}")
-          + f" Therefore, genomic evidence (including dDDH, ANI and AAI values, together with phylogenetic and phylogenomic "
-          f"analyses) strongly supported the classification of strain {fl} as a novel species within the genus {G}.")
+          + pocp_sentence(ctx, f0, fl, G, rb)
+          + V("ogr3", f" Taken together, relatedness indices and phylogenomic placement indicate that strain {fl} belongs to a "
+                      f"species of {G} that has not been described.",
+              f" Genome-based evidence therefore separates strain {fl} from all recognised species of {G}.",
+              f" These genomic data consistently support the recognition of strain {fl} as a new species of {G}."))
     elif mode == "reclass":
         P(f"The genome sizes of the type strains studied ranged from "
           f"{fnum(pd.to_numeric(gt.loc[gt.role == 'ingroup', 'size_bp'], errors='coerce').min() / 1e6, 1)} to "
           f"{fnum(pd.to_numeric(gt.loc[gt.role == 'ingroup', 'size_bp'], errors='coerce').max() / 1e6, 1)} Mbp, with G+C contents "
           f"of {fnum(pd.to_numeric(gt.loc[gt.role == 'ingroup', 'gc'], errors='coerce').min(), 1)}–"
           f"{fnum(pd.to_numeric(gt.loc[gt.role == 'ingroup', 'gc'], errors='coerce').max(), 1)}%; all genome assemblies met the "
-          f"quality criteria (≥95% completeness, ≤5% contamination) recommended for taxonomic purposes {rb.cite('checkm', 'riesco2024')} (Table 1).")
+          f"quality criteria (≥95% completeness, ≤5% contamination) recommended for taxonomic purposes {rb.cite('checkm', 'riesco2024')} (Table ⟦T:t1⟧).")
         for r in D["reclass"]:
-            P(f"The type strains {short(r['senior'])} and {short(r['junior'])} shared "
-              + (f"a dDDH value of {r['dDDH_txt']}%, " if r["dDDH"] is not None else f"{tbc('dDDH (TYGS)')}, ")
-              + f"an ANI value of {r['ANI']:.1f}% and an AAI value of {fnum(r['AAI'], 1)}% (Table 4; Fig. 2), above the "
-              f"established species delineation thresholds (70% for dDDH, 95–96% for ANI and 95% for AAI) "
-              f"{rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')}."
-              + (f" The dDDH value falls within the 70–79% range proposed for subspecies delineation {rb.cite('subspecies2014')}."
-                 if r["kind"] == "subspecies" else ""))
-            P(f"Therefore, in accordance with the Rules of the International Code of Nomenclature of Prokaryotes "
-              f"{rb.cite('icnp2023')}, and given that {full(r['senior'])} has priority over {full(r['junior'])}, we propose the "
-              f"reclassification of {full(r['junior'])} as a later heterotypic synonym of {full(r['senior'])}.")
+            dd_ = (f"a dDDH value of {r['dDDH_txt']}%" if r["dDDH"] is not None else f"{tbc('dDDH (TYGS)')}")
+            P(V("rsh", f"Between {short(r['senior'])} and {short(r['junior'])}, {dd_}, ANI of {r['ANI']:.1f}% and AAI of "
+                       f"{fnum(r['AAI'], 1)}% were obtained (Table ⟦T:t4⟧; Fig. ⟦F:heat⟧), exceeding the species cut-offs "
+                       f"(70% dDDH; 95–96% ANI; 95% AAI) {rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')}.",
+                f"The two type strains, {short(r['senior'])} and {short(r['junior'])}, gave {dd_}, an ANI of {r['ANI']:.1f}% and an "
+                f"AAI of {fnum(r['AAI'], 1)}% (Table ⟦T:t4⟧; Fig. ⟦F:heat⟧); each index is above the threshold used to separate "
+                f"species {rb.cite('ggdc2013', 'fastani', 'konstantinidis2005')}.")
+              + (f" With a dDDH between 70 and 79%, the pair falls in the range proposed for distinguishing subspecies "
+                 f"{rb.cite('subspecies2014')}." if r["kind"] == "subspecies" else ""))
+            ys, yj = str(r.get("year_senior", "")), str(r.get("year_junior", ""))
+            same_year = ys and ys == yj and ys != "9999"
+            if r["kind"] == "subspecies":
+                ep_s, ep_j = g.loc[r['senior'], 'species'].split()[1], g.loc[r['junior'], 'species'].split()[1]
+                sp_s = g.loc[r['senior'], 'species']
+                P(f"Under Rule 50b of the International Code of Nomenclature of Prokaryotes (ICNP) {rb.cite('icnp2023')}, a species "
+                  f"lowered to the rank of subspecies keeps its epithet, and Rule 45 requires the subspecies containing the type "
+                  f"strain of the species to bear the species epithet. We therefore propose *{sp_s} subsp. {ep_j}* comb. nov. "
+                  f"for {full(r['junior'])}, which, by Rule 40d, also establishes *{sp_s} subsp. {ep_s}* for the subspecies that "
+                  f"includes the type strain of {md_species(sp_s)}."
+                  + (f" {tbc('Both epithets date from ' + ys + ': check which was validly published first (Rule 42)')}" if same_year else ""))
+            elif same_year:
+                P(f"Both names were validly published in {ys}. Rule 42 of the ICNP {rb.cite('icnp2023')} retains the earliest "
+                  f"legitimate epithet when taxa are united; when two epithets share the same date, the authors who first unite "
+                  f"the taxa choose between them, and that choice must be followed. We retain {full(r['senior'])} and propose "
+                  f"{full(r['junior'])} as its later heterotypic synonym {tbc('confirm the exact dates of valid publication (IJSEM issue / Validation List); if they differ, the earlier name has priority')}.")
+            else:
+                P(V("r42", f"Because {full(r['senior'])} was validly published before {full(r['junior'])}, Rule 42 of the ICNP "
+                           f"{rb.cite('icnp2023')} gives priority to the earlier epithet; we therefore propose that "
+                           f"{full(r['junior'])} be treated as a later heterotypic synonym of {full(r['senior'])}.",
+                    f"Applying Rule 42 of the ICNP {rb.cite('icnp2023')}, under which the earliest legitimate epithet is retained when "
+                    f"two species are united, we propose {full(r['junior'])} as a later heterotypic synonym of {full(r['senior'])}, "
+                    f"which has priority ({ys} versus {yj})."))
     else:
         for u, ref in D["member"]:
             c = closest_to(ctx, u, gt)
             P(f"Strain {md_species(g.loc[u, 'species'])} shared an ANI value of {fnum(c['ANI'], 1)}%, an AAI value of "
               f"{fnum(c['AAI'], 1)}% and " + (f"a dDDH value of {c['dDDH_txt']}%" if c["dDDH"] is not None else tbc("dDDH (TYGS)"))
-              + f" with {short(ref)}, indicating that it belongs to this species (Table 4).")
+              + f" with {short(ref)}, indicating that it belongs to this species (Table ⟦T:t4⟧).")
         if not D["member"]:
             P(f"No pair of type strains exceeded the species delineation thresholds. {tbc('discussion')}")
     if CHT:
         sub("In silico chemotaxonomic analysis")
         for t_ in CHT["results"]:
-            P(t_.replace("Fig. X", "Fig. 5").replace("Fig. S1", figdot), style="Paragraph")
+            P(t_.replace("Fig. X", "Fig. ⟦F:chem⟧").replace("Fig. S1", figdot), style="Paragraph")
     H2("Conclusion")
     if mode == "novel":
-        P(f"In conclusion, the polyphasic taxonomic analysis presented above supports the classification of strain {fl} as the "
-          f"type strain of a novel species within the genus {G}, for which the name {newsp.rstrip('.')}. is proposed.", style="Paragraph")
+        P(V("conc", f"Phylogenetic, genomic, phenotypic and chemotaxonomic data concur in distinguishing strain {fl} from the "
+                    f"recognised species of {G}. We therefore propose the new species {newsp.rstrip('.')}., with {fl} as its type strain.",
+            f"Strain {fl} differs from all {G} species with validly published names in its genome relatedness values, its "
+            f"phylogenetic position and its phenotype. It is proposed as the type strain of {newsp.rstrip('.')}.",
+            f"On the basis of the evidence presented, strain {fl} is considered to represent a novel species of the genus {G}, "
+            f"for which we propose the name {newsp.rstrip('.')}."), style="Paragraph")
     elif mode == "reclass":
-        P("In conclusion, the genome-based evidence presented above supports the reclassification of "
-          + "; ".join(f"{full(r['junior'])} as a later heterotypic synonym of {full(r['senior'])}" for r in D["reclass"]) + ".",
-          style="Paragraph")
+        P(V("rconc", "Genome relatedness indices and phylogenies converge on the same conclusion, which leads us to propose ",
+            "Together, these results justify ", "All lines of genomic evidence support ")
+          + "; ".join((f"the union of {full(r['junior'])} with {md_species(g.loc[r['senior'], 'species'])} at subspecies level"
+                       if r["kind"] == "subspecies" else
+                       f"the reclassification of {full(r['junior'])} as a later heterotypic synonym of {full(r['senior'])}")
+                      for r in D["reclass"]) + ".", style="Paragraph")
     else:
         P(tbc("conclusion"), style="Paragraph")
 
     # =========================================================== DESCRIPTIONS
     if mode == "novel":
         s, gc, _ = gstats(f0)
-        H1(f"Description of {genus_name} {epithet} sp. nov.")
-        P(f"{md_species(genus_name + ' ' + epithet)} ({tbc('etymology: pronunciation, Latin form and meaning')}).")
+        if new_genus:
+            # ICNP Règles 27(2) et 33a : nom suivi de « gen. nov. », étymologie, propriétés, espèce type (Note 2 de la Règle 27 :
+            # le genre et l'espèce doivent être validement publiés ensemble)
+            hp = doc.add_paragraph(style=S("Heading 1"))
+            add_rich(hp, f"Description of *{new_genus}* gen. nov.")
+            P(f"*{new_genus}* ({tbc('etymology of the genus name: pronunciation, Latin/Greek elements, gender')}).")
+            P(f"{tbc('genus-level traits shared by the members: Gram reaction, cell shape, motility, oxygen requirement, major menaquinone(s), polar lipids, major fatty acids, peptidoglycan diamino acid')} "
+              f"The genomic DNA G+C content of the type species is {fnum(gc, 1)} mol%. The genus is separated from its closest "
+              f"relatives by its position in phylogenomic trees and by POCPu values below the genus boundary "
+              f"{tbc('verify the POCPu and AAI values in the text')}. The type species is *{new_genus} {epithet}*.")
+        hp = doc.add_paragraph(style=S("Heading 1"))
+        add_rich(hp, f"Description of *{sp_genus} {epithet}* " + ("sp. nov." if not new_genus else "sp. nov."))
+        P(f"*{sp_genus} {epithet}* ({tbc('etymology: pronunciation, Latin form and meaning')}).")
         P(f"{tbc('cell morphology, Gram reaction, oxygen requirement, colony/mycelium characteristics, growth ranges and optima (temperature, pH, NaCl), substrates used, enzymatic activities, chemotaxonomic features')} "
-          f"The G+C content of the DNA is {fnum(gc, 1)}% (WGS), its approximate size {fnum(s / 1e6, 1)} Mbp.")
-        P(f"The type strain, {fl} (= {tbc('culture collection numbers')}) was isolated from {tbc('isolation source, location, country')}. "
-          f"The 16S rRNA gene sequence and the genome sequence accession numbers in the GenBank are {tbc('16S accession')} and "
-          f"{tbc('genome accession')}, respectively.")
+          f"The genome is approximately {fnum(s / 1e6, 1)} Mbp long and its DNA G+C content is {fnum(gc, 1)} mol% (genome-derived).")
+        P(V("ts", f"The type strain, {fl} (= {tbc('two culture collection numbers in different countries (ICNP Rule 30(3b))')}), was isolated from "
+                  f"{tbc('isolation source, location, country')}. GenBank accession numbers: 16S rRNA gene, {tbc('16S accession')}; "
+                  f"genome, {tbc('genome accession')}.",
+            f"The type strain is {fl} (= {tbc('two culture collection numbers in different countries (ICNP Rule 30(3b))')}), recovered from "
+            f"{tbc('isolation source, location, country')}. Its 16S rRNA gene and genome sequences are available in GenBank under "
+            f"{tbc('16S accession')} and {tbc('genome accession')}, respectively."))
     elif mode == "reclass":
         for r in D["reclass"]:
             sen, jun = r["senior"], r["junior"]
-            H1(f"Emended description of {g.loc[sen, 'species']} {g.loc[sen, 'authority']}")
-            P(f"Synonym: {full(jun)}.")
             k = D["desc"].get(g.loc[sen, "species"], "")
             size = fnum(float(g.loc[sen, 'size_bp']) / 1e6, 2) if str(g.loc[sen, 'size_bp']) not in ("", "nan") else "?"
-            P(f"The description is as given by {tbc('authors (year)')} {rb.cite(k) if k else tbc('reference')} with the following "
-              f"amendments. {tbc('characteristics variable between the type strains')} The genome size of the type strain is "
-              f"{size} Mbp and its G+C content is {fnum(g.loc[sen, 'gc'], 1)}% (WGS).")
-            P(f"The type strain is {str(g.loc[sen, 'lpsn_type_strains']).replace('; ', ' = ')}. The GenBank accession number of "
-              f"the 16S rRNA gene sequence of the type strain is {g.loc[sen, 'acc_16S']} and that of the genome sequence is "
-              f"{g.loc[sen, 'assembly']}.")
+            by = ""
+            if k and rb.text(k):
+                ay = _author_year(rb.text(k))
+                by = re.sub(r" ((?:19|20)\d{2}|n\.d\.)$", r" (\1)", ay)
+            amend = emended_amendments(D, sen, jun)
+            amend_txt = " ".join(amend) if amend else tbc("characteristics that differ between the type strains")
+            ts = str(g.loc[sen, 'lpsn_type_strains']).split("; ")
+            ts_txt = f"{Tm(ts[0])}" + (f" (= {' = '.join(Tm(x) for x in ts[1:])})" if len(ts) > 1 else "")
+            if r["kind"] == "subspecies":
+                # ICNP Règle 46 : la création d'une sous-espèce crée automatiquement la sous-espèce type (Deinococcus, modèle)
+                spn = g.loc[sen, "species"]
+                ep1, ep2 = spn.split()[1], g.loc[jun, "species"].split()[1]
+                for sub_i, ep in ((sen, ep1), (jun, ep2)):
+                    hp = doc.add_paragraph(style=S("Heading 1"))
+                    add_rich(hp, f"Description of *{spn} subsp. {ep}* subsp. nov.")
+                    other_ep = ep2 if ep == ep1 else ep1
+                    tsi = str(g.loc[sub_i, 'lpsn_type_strains']).split("; ")
+                    P(f"*{spn} subsp. {ep}* ({ep}. {tbc('etymology as in the original description')}).")
+                    P(f"The description is as provided by {by or tbc('authors (year)')} {rb.cite(k) if k else ''} with the following "
+                      f"additions. *{spn} subsp. {ep}* subsp. nov. can be differentiated from *{spn} subsp. {other_ep}* subsp. nov. "
+                      f"by OGRI values (ANI and dDDH) {tbc('and phenotypic characteristics')}. The genomic G+C content of the type "
+                      f"strain is {fnum(g.loc[sub_i, 'gc'], 1)}% and its genome size is "
+                      f"{fnum(float(g.loc[sub_i, 'size_bp']) / 1e6, 1) if str(g.loc[sub_i, 'size_bp']) not in ('', 'nan') else '?'} Mbp.")
+                    P(f"The type strain is {Tm(tsi[0])}" + (f" (= {' = '.join(Tm(x) for x in tsi[1:])})" if len(tsi) > 1 else "")
+                      + f". The GenBank assembly accession number of the genome of the type strain is {g.loc[sub_i, 'assembly']}"
+                      + (f" and the accession number of its 16S rRNA gene sequence is {g.loc[sub_i, 'acc_16S']}" if g.loc[sub_i, 'acc_16S'] else "")
+                      + ".")
+                continue
+            hp = doc.add_paragraph(style=S("Heading 1"))
+            add_rich(hp, f"Emended description of {md_species(g.loc[sen, 'species'])} {g.loc[sen, 'authority']}")
+            P(f"Synonym: {full(jun)}.")
+            giv = rb.cite(k) if (k and rb.style == "authoryear") else f"by {by or tbc('authors (year)')} {rb.cite(k) if k else tbc('reference')}"
+            P(f"The description is as given {giv} with the "
+              f"following amendments. {amend_txt} The genome size of the type strain is {size} Mbp and the G+C content of its "
+              f"genomic DNA is {fnum(g.loc[sen, 'gc'], 1)} mol% (genome-derived). [VERIFY amendments against the original descriptions]")
+            a16_ = g.loc[sen, 'acc_16S'] or tbc('16S accession')
+            P(V("ets", f"The type strain is {ts_txt}. GenBank accession numbers: 16S rRNA gene, {a16_}; genome assembly, {g.loc[sen, 'assembly']}.",
+                f"Type strain: {ts_txt}. Its 16S rRNA gene sequence ({a16_}) and genome assembly ({g.loc[sen, 'assembly']}) are "
+                f"available from GenBank."))
+
+    # ---------------- comb. nov. et gen. nov. demandés (transfers)
+    this_auth = str(cfg.get("authority_this_study", "") or "").strip() or tbc("authors of this study and year, e.g. Saker et al. 2027")
+    if TR:
+        H2("Taxonomic conclusions")
+        P(V("tconc", "On the basis of the genome relatedness indices (AAI, POCPu) and phylogenomic placements reported above, we propose ",
+            "Genus-level evidence (AAI, POCPu and core-genome phylogeny) leads us to propose ")
+          + andjoin([f"the transfer of {full(x['i'])} to " + (f"the new genus *{x['to']}*" if x["new_genus"] else f"the genus *{x['to']}*")
+                     for x in TR]) + f". {tbc('summarise the genus-level evidence: AAI and POCPu ranges, monophyly')}")
+        done_gen = set()
+        for x in TR:
+            i = x["i"]
+            old = g.loc[i, "species"]
+            ep = x["epithet"] or old.split()[1]
+            auth = str(g.loc[i, "authority"] or "")
+            m_ = re.match(r"^(?:corrig\.\s*)?\(([^)]+)\)", auth)
+            basauth = m_.group(1) if m_ else re.sub(r"^corrig\.\s*", "", auth)
+            newname = f"{x['to']} {ep}"
+            if x["new_genus"] and x["to"] not in done_gen:
+                done_gen.add(x["to"])
+                hp = doc.add_paragraph(style=S("Heading 1"))
+                add_rich(hp, f"Description of *{x['to']}* gen. nov.")
+                P(f"*{x['to']}* ({tbc('etymology of the new genus name, with gender')}).")
+                ts_ = [y for y in TR if y["to"] == x["to"]][0]
+                tsname = f"{x['to']} {ts_['epithet'] or g.loc[ts_['i'], 'species'].split()[1]}"
+                P(f"{tbc('genus-level characteristics: cell morphology, Gram reaction, motility, oxygen relation, peptidoglycan, menaquinones, polar lipids, major fatty acids, and the traits separating it from the closest genera')} "
+                  f"The genomic DNA G+C content of the type species is {fnum(g.loc[ts_['i'], 'gc'], 1)} mol%. "
+                  f"Type species: *{tsname}* comb. nov.")
+            hp = doc.add_paragraph(style=S("Heading 1"))
+            add_rich(hp, f"Description of *{newname}* ({basauth}) comb. nov.")
+            P(f"Basonym: {md_species(old)} {auth}.")
+            P(f"*{ep}* ({tbc('etymology as in the original description; adapt the gender of an adjectival epithet to the new genus (Rules 12c and 41a)')}).")
+            k = D["desc"].get(old, "")
+            ts = str(g.loc[i, 'lpsn_type_strains']).split("; ")
+            giv = (f"{rb.cite(k)}" if (k and rb.style == "authoryear") else
+                   f"by {(_author_year(rb.text(k)) if k and rb.text(k) else tbc('authors (year)'))} {rb.cite(k) if k else ''}")
+            P(f"The description is as given for {md_species(old)} {giv}. {tbc('main features of the species, if desired')} The type strain is {Tm(ts[0])}"
+              + (f" (= {' = '.join(Tm(y) for y in ts[1:])})" if len(ts) > 1 else "")
+              + f". GenBank accession numbers: 16S rRNA gene, {g.loc[i, 'acc_16S'] or tbc('16S accession')}; genome assembly, "
+              f"{g.loc[i, 'assembly']}. The genomic DNA G+C content of the type strain is {fnum(g.loc[i, 'gc'], 1)} mol%. "
+              f"Authority of the new combination: *{newname}* ({basauth}) {this_auth} (Rule 34a).")
 
     # =========================================================== TABLES
     H2("Tables")
     rbn = lambda s: s.replace("[checkm]", rb.cite("checkm"))
     set_orientation(doc, landscape=True)
-    docx_table(doc, 1, cap["c1"][0], *plan["t1"], notes=[rbn(n) for n in cap["c1"][1]], widths=TABLE1_W)
+    docx_table(doc, "⟦T:t1⟧", cap["c1"][0], *plan["t1"], notes=[rbn(n) for n in cap["c1"][1]], widths=TABLE1_W)
     set_orientation(doc, landscape=False)
     plan_rb = table_plan(ctx, D, rb=rb)  # en-têtes des tableaux 2/3 avec les numéros de références
-    docx_table(doc, 2, cap["c2"][0], None, *plan_rb["t2"], notes=cap["c2"][1])
-    docx_table(doc, 3, cap["c3"][0], None, *plan_rb["t3"], notes=cap["c3"][1])
+    docx_table(doc, "⟦T:t2⟧", cap["c2"][0], None, *plan_rb["t2"], notes=cap["c2"][1])
+    docx_table(doc, "⟦T:t3⟧", cap["c3"][0], None, *plan_rb["t3"], notes=cap["c3"][1])
     for k, blk in enumerate(plan["t4"]):
-        num = "4" if len(plan["t4"]) == 1 else f"4{'abcdefghij'[k]}"
+        num = "⟦T:t4⟧" if len(plan["t4"]) == 1 else f"⟦T:t4⟧{'abcdefghij'[k]}"
         docx_table(doc, num, cap["c4"][0], *blk, notes=cap["c4"][1])
 
     # =========================================================== FIGURE CAPTIONS
@@ -3829,48 +5220,125 @@ def step_article(ctx):
     rel = (f"This illustrates the taxonomic position of strain {fl} relative to the other species of the genus."
            if mode == "novel" else f"This illustrates the relationships among the type strains of the genus {G}.")
     caps = [
-        ("Fig. 1", f"Phylogenomic tree based on genome sequences in the TYGS tree inferred with FastME 2.1.6.1 {rb.cite('fastme')} "
-                   f"from the Genome BLAST Distance Phylogeny approach (GBDP). The branch lengths are scaled in terms of GBDP "
-                   f"distance formula d5. This illustrates the evolutionary relationship between {who} and all type species of "
-                   f"the genus {G}. The numbers above the branches are GBDP pseudo-bootstrap support values from 100 "
-                   f"replications. The tree was rooted at the midpoint {rb.cite('farris1972')}. {og_md} was used as an outgroup. "
-                   f"GenBank assembly accession numbers are given in parentheses."
+        ("Fig. ⟦F:gbdp⟧", V("cgbdp", f"Whole-genome GBDP tree (TYGS) of {who} and the type strains of {G} species, inferred with FastME "
+                                    f"{rb.cite('fastme')} from intergenomic distances (formula d5, which also scales the branches). "
+                                    f"Values at nodes are pseudo-bootstrap supports (100 replicates); midpoint rooting "
+                                    f"{rb.cite('farris1972')}; outgroup, {og_md}. Assembly accessions are in parentheses.",
+                          f"Genome BLAST Distance Phylogeny (GBDP) tree computed by TYGS for {who} and the type strains of the genus "
+                          f"{G}. FastME {rb.cite('fastme')} was applied to d5 distances, which define the branch lengths; numbers "
+                          f"above branches are pseudo-bootstrap values from 100 replicates. The tree is rooted at its midpoint "
+                          f"{rb.cite('farris1972')}, with {og_md} as outgroup; GenBank assembly accessions follow each name.")
+                   
                    + ("" if ctx.p("fig", "Fig1_GBDP_TYGS.png").exists() else f" {tbc('import the TYGS results to generate this figure')}")),
-        ("Fig. 2", f"Heatmap of pairwise ANI (upper triangle) and AAI (lower triangle) values (%) between {who} and the type "
+        ("Fig. ⟦F:heat⟧", f"Heatmap of pairwise ANI (upper triangle) and AAI (lower triangle) values (%) between {who} and the type "
                    f"strains of the genus {G}. Rows and columns are ordered according to hierarchical clustering (average "
                    f"linkage, Euclidean distance) of the ANI values; the dendrogram is shown on the left. Values ≥95% "
                    f"correspond to the species delineation threshold (dashed line on the colour scale). n.d., ANI not "
                    f"determined (below the FastANI detection limit of about 75%). GenBank assembly accession numbers are "
                    f"given in parentheses."),
-        ("Fig. 3", f"Phylogenetic tree for species of the genus {G} calculated from almost complete 16S rRNA gene sequences "
-                   f"using the maximum-likelihood method {rb.cite('iqtree2', 'felsenstein1981')}{(' (' + model + ' model)') if model else ''}. "
-                   f"{rel} Numbers at the nodes are SH-aLRT/ultrafast bootstrap support values (%) from {bs} replicates "
-                   f"(only values ≥{ctx.cfg.get('show_support_min', 70)}% are shown). {og_md} was used as an outgroup. GenBank "
-                   f"accession numbers are given in parentheses. Bar, {scale_of(ctx, 'Fig3_16S_ML')} substitutions per nucleotide position."),
-        ("Fig. 4", core_caption(ctx, D, rb, who, G, og_md)),
+        ("Fig. ⟦F:ml16⟧", V("cml", f"Maximum-likelihood tree {rb.cite('iqtree2', 'felsenstein1981')} of nearly full-length 16S rRNA gene "
+                                  f"sequences of {who} and the type strains of {G}{(', inferred under the ' + model + ' model') if model else ''}. "
+                                  f"Node labels give SH-aLRT and ultrafast bootstrap supports (%, {bs} replicates), shown when "
+                                  f"≥{ctx.cfg.get('show_support_min', 70)}%. Outgroup, {og_md}; GenBank accessions in parentheses. "
+                                  f"Bar, {scale_of(ctx, 'Fig3_16S_ML')} substitutions per nucleotide position.",
+                         f"16S rRNA gene phylogeny of {who} and the type strains of the genus {G}, reconstructed by maximum likelihood "
+                         f"{rb.cite('iqtree2', 'felsenstein1981')}{(' (' + model + ')') if model else ''}. Supports (SH-aLRT/ultrafast "
+                         f"bootstrap, {bs} replicates) are shown at nodes when ≥{ctx.cfg.get('show_support_min', 70)}%. The tree is "
+                         f"rooted with {og_md}; accession numbers follow strain designations. Bar, "
+                         f"{scale_of(ctx, 'Fig3_16S_ML')} substitutions per nucleotide position.")),
+        ("Fig. ⟦F:core⟧", core_caption(ctx, D, rb, who, G, og_md)),
     ]
     if CHT:
-        caps.append(("Fig. 5", CHT["legends"][0]))
+        caps.append(("Fig. ⟦F:chem⟧", CHT["legends"][0]))
     for lab, txt in caps:
         p = doc.add_paragraph(style=S("Normal"))
         add_rich(p, lab + " ", bold_all=True)
         add_rich(p, txt)
     H1("Supplementary material captions")
     scaps = [
-        ("Fig. S1", f"Phylogenetic tree for species of the genus {G} calculated from almost complete 16S rRNA gene sequences "
-                    f"using the neighbour-joining method {rb.cite('saitou1987', 'kimura1980')}. {rel} Numbers at nodes are "
-                    f"bootstrap values, expressed as percentages of {bs} resamplings (only values ≥{ctx.cfg.get('show_support_min', 70)}% "
-                    f"are shown). {og_md} was used as an outgroup. Bar, {scale_of(ctx, 'FigS1_16S_NJ')} substitutions per nucleotide position."),
-        ("Fig. S2", f"Phylogenetic tree for species of the genus {G} calculated from almost complete 16S rRNA gene sequences "
-                    f"using the maximum-parsimony method {rb.cite('fitch1971', 'mpboot')}. {rel} Numbers at nodes are bootstrap "
-                    f"values, expressed as percentages of {bs} resamplings (only values ≥{ctx.cfg.get('show_support_min', 70)}% are "
-                    f"shown). {og_md} was used as an outgroup. Bar, {scale_of(ctx, 'FigS2_16S_MP')} substitutions per site."),
+        ("Fig. ⟦SF:nj16⟧", V("cnj", f"Neighbour-joining tree {rb.cite('saitou1987', 'kimura1980')} of 16S rRNA gene sequences of {who} and "
+                                   f"the type strains of {G}. Bootstrap percentages ({bs} resamplings) are given when "
+                                   f"≥{ctx.cfg.get('show_support_min', 70)}%. Outgroup, {og_md}. Bar, "
+                                   f"{scale_of(ctx, 'FigS1_16S_NJ')} substitutions per nucleotide position.",
+                          f"16S rRNA gene tree of {who} and the type strains of the genus {G} built by neighbour joining "
+                          f"{rb.cite('saitou1987', 'kimura1980')} (Kimura 2-parameter distances). Nodes show bootstrap support "
+                          f"(%, {bs} resamplings) when ≥{ctx.cfg.get('show_support_min', 70)}%; rooted with {og_md}. Bar, "
+                          f"{scale_of(ctx, 'FigS1_16S_NJ')} substitutions per nucleotide position.")),
+        ("Fig. ⟦SF:mp16⟧", V("cmp", f"Maximum-parsimony tree {rb.cite('fitch1971', 'mpboot')} of 16S rRNA gene sequences of {who} and the "
+                                   f"type strains of {G}. Bootstrap percentages ({bs} resamplings) are given when "
+                                   f"≥{ctx.cfg.get('show_support_min', 70)}%. Rooted with {og_md}",
+                          f"16S rRNA gene tree of {who} and the type strains of the genus {G} inferred by maximum parsimony "
+                          f"{rb.cite('fitch1971', 'mpboot')}. Nodes show bootstrap support (%, {bs} resamplings) when "
+                          f"≥{ctx.cfg.get('show_support_min', 70)}%; the outgroup is {og_md}")
+                    + (f". Bar, {scale_of(ctx, 'FigS2_16S_MP')} substitutions per site."
+                       if scale_of(ctx, 'FigS2_16S_MP') != "cladogram" else "; drawn as a cladogram (branch lengths not to scale).")),
     ]
     if CHT:
-        scaps.append(("Fig. S4" if mode == "novel" else "Fig. S3", CHT["legends"][1]))
+        scaps.append(("Fig. ⟦SF:chemdot⟧", CHT["legends"][1]))
     if mode == "novel":
-        scaps.append(("Fig. S3", f"Two-dimensional thin-layer chromatogram of the polar lipids of strain {fl} {tbc('staining reagents')}."))
-    for lab, txt in scaps:
+        scaps.append(("Fig. ⟦SF:tlc⟧", f"Two-dimensional thin-layer chromatogram of the polar lipids of strain {fl} {tbc('staining reagents')}."))
+    # tableaux et jeux de données supplémentaires
+    genera_s1 = andjoin(list(dict.fromkeys([f"*{g.loc[i, 'species'].split()[0]}*" for i in list(D["ing"]) + list(D["og"])])))
+    stabs = []
+    if len(S1):
+        s1rows = S1.sort_values("role", key=lambda c: c.map({"outgroup": 2}).fillna(0))
+        s1cols = ["Species", "Strain", "Deposit accession", "16S copies", "Copy length (bp)", "Best identity (%)",
+                  "Best differences (n)", "Worst identity (%)", "Worst differences (n)", "Aligned length (bp)"]
+        note = table_s1_note(ctx, S1, G)
+        found = ctx.p("rrna", "16S_deposits_found_by_strain_code.tsv")
+        if found.exists() and found.stat().st_size > 1:
+            ff = pd.read_csv(found, sep="\t", dtype=str).fillna("")
+            if len(ff):
+                note += (" The deposits of " + andjoin([f"{md_abbr(x)}" for x in ff.iloc[:, 0]]) +
+                         " were not cited in the LPSN and were located in the NCBI Nucleotide database by strain designation.")
+                for _, fr in ff.iterrows():
+                    sp_, acc_, ttl = fr["species"], fr["accession"], str(fr.get("title", ""))
+                    if sp_.lower() not in ttl.lower():
+                        filed = re.match(r"^(.*?)(?:\s+strain|\s+16S|\s+gene|$)", ttl).group(1).strip()
+                        note += (f" {md_abbr(sp_)}'s deposit ({acc_}) is filed under another designation, *{filed}*, rather "
+                                 f"than the current binomial [VERIFY: earlier name of the same strain, or mismatched deposit].")
+        for _, r in S1[S1["role"] == "outgroup"].iterrows():
+            note += f" *{r['Species']}* {r['Strain']}, the outgroup, matched its genome assembly at {r['Best identity (%)']}%."
+        stabs.append(("Table ⟦ST:s16⟧",
+                      f"Comparison of NCBI-deposited 16S rRNA gene sequences with those extracted from the corresponding genome "
+                      f"assemblies of {genera_s1} type strains used in this study. Each NCBI-deposited 16S rRNA gene sequence "
+                      f"was aligned against every 16S rRNA gene copy recovered in silico from the corresponding whole-genome "
+                      f"assembly (barrnap), scored by MUSCLE v5 alignment over the mutual core span of the alignment.",
+                      s1cols, [[(f"*{r[c]}*" if c == "Species" else (Tm(r[c]) if c == "Strain" else r[c])) for c in s1cols]
+                               for _, r in s1rows.iterrows()], note))
+    if mode == "reclass":
+        rows_o = []
+        for r in D["reclass"]:
+            a_, b_ = r["senior"], r["junior"]
+            sa_, sb_ = rrna_seq(ctx, a_), rrna_seq(ctx, b_)
+            s16 = pair_identity(str(sa_), str(sb_))[0] if (sa_ is not None and sb_ is not None) else None
+            rows_o.append([f"{md_abbr(g.loc[b_, 'species'])} vs {md_abbr(g.loc[a_, 'species'])}", tbc("original value"),
+                           f"{s16:.2f}" if s16 else "n.d.", tbc("original wet-lab DDH"),
+                           (r.get("dDDH_txt") or "n.d."), tbc("reference")])
+        stabs.append(("Table ⟦ST:s2orig⟧", "Original (pre-genomic) versus genome-derived 16S rRNA gene and DNA–DNA relatedness "
+                      "values for the pair(s) of type strains studied.",
+                      ["Pair", "Original 16S similarity (%)", "Genome-derived 16S similarity (%)", "Original wet-lab DDH (%)",
+                       "Genome-derived dDDH (%)", "Reference (original)"], rows_o,
+                      "Genome-derived dDDH values (formula d4) are given with their confidence intervals."))
+    plan_rb2 = table_plan(ctx, D, rb=rb)
+    if plan_rb2.get("t_phys_all"):
+        hd, bd = plan_rb2["t_phys_all"]
+        stabs.append(("Table ⟦ST:physall⟧", "Physiological and biochemical characteristics of the strains compared, compiled from "
+                      "the original (and emended) species descriptions.", hd, bd,
+                      "+, positive; −, negative; w, weakly positive; v, variable; ND, no data. Values were text-mined from the "
+                      "cited descriptions and must be checked against them before submission."))
+    if CHT:
+        stabs.append(("Table ⟦ST:chemmark⟧", "Diagnostic chemotaxonomic marker enzymes: presence in the strain(s) studied and "
+                      "number of type strains per genus carrying each enzyme (provided as a separate Excel file).", None, None, ""))
+        stabs.append(("Table ⟦ST:chemdisc⟧", "Enzymes that best separate the genus studied from each compared genus (provided as "
+                      "a separate Excel file).", None, None, ""))
+    dcaps = [("Dataset ⟦DS:genomes⟧", "Genome accessions, assembly level, and quality metrics for all genomes used in this study."),
+             ("Dataset ⟦DS:aln16⟧", "Multiple sequence alignment of the 16S rRNA gene sequences used to build Fig. ⟦F:ml16⟧, "
+                                    "Fig. ⟦SF:nj16⟧, and Fig. ⟦SF:mp16⟧.")]
+    if CHT:
+        dcaps.append(("Dataset ⟦DS:chemmat⟧", "Chemotaxonomic gene matrix (EC number counts) of the strain(s) studied and of the "
+                                             "reference type strains."))
+    for lab, txt in scaps + [(l_, c_) for l_, c_, *_ in stabs] + dcaps:
         p = doc.add_paragraph(style=S("Normal"))
         add_rich(p, lab + " ", bold_all=True)
         add_rich(p, txt)
@@ -3885,17 +5353,71 @@ def step_article(ctx):
         P(lab, style="Normal", bold=True)
         P(txt, style="Normal")
     H2("Conflict of interest ")
-    P("The authors declare that they have no conflicts of interest.", style="Paragraph")
+    P(V("coi", "None of the authors has a conflict of interest to declare.", "The authors report no conflict of interest.",
+        "No conflict of interest exists for any of the authors."), style="Paragraph")
     P("Data availability", style="Normal", bold=True)
     if mode == "novel":
-        P(f"The GenBank accession numbers for the 16S rRNA gene sequence of strain {fl} is {tbc('16S accession')} and its draft "
-          f"genome was deposited in GenBank under the accession number {tbc('genome accession')}. The accession numbers of all "
-          f"other sequences analysed are listed in Table 1.", style="Normal")
+        P(V("dav", f"Sequences generated in this study are available in GenBank ({tbc('16S accession')}, 16S rRNA gene of strain {fl}; "
+                   f"{tbc('genome accession')}, its genome). Accessions of the public sequences analysed are listed in Table ⟦T:t1⟧.",
+            f"The 16S rRNA gene ({tbc('16S accession')}) and genome ({tbc('genome accession')}) sequences of strain {fl} have been "
+            f"deposited in GenBank; Table ⟦T:t1⟧ gives the accession numbers of all other sequences used."), style="Normal")
     else:
         P("All genome and 16S rRNA gene sequences analysed in this study are publicly available in GenBank under the accession "
-          "numbers listed in Table 1.", style="Normal")
+          "numbers listed in Table ⟦T:t1⟧.", style="Normal")
     P("Ethical statement", style="Normal", bold=True)
-    P("This study does not describe any experimental work related to human or animals.", style="Footnotes")
+    P(V("eth", "No experiments involving humans or animals were carried out in this work.",
+        "This work involved no human participants and no animal experimentation."), style="Footnotes")
+
+    # =========================================================== NUMÉROTATION (ordre de citation)
+    NUMS = apply_numbering(doc)
+    abs_words, inside_ = 0, False
+    for par_ in doc.paragraphs:
+        if par_.text.strip().startswith("Abstract"):
+            inside_ = True
+            continue
+        if inside_ and par_.style.name == S("Heading 1"):
+            break
+        if inside_:
+            abs_words += len(re.sub(r"\[(?:TO BE|VERIFY)[^\]]*\]", "x", par_.text).split())
+    if abs_words > J["abstract_max"]:
+        log.warning(f"[Article] Résumé : {abs_words} mots (> {J['abstract_max']} autorisés par {J['short']}) — à raccourcir")
+    (ctx.p("infos", "numbering.json")).write_text(json.dumps(NUMS, indent=1))
+    try:
+        sfig_file = {"SF:nj16": ctx.p("fig", "FigS1_16S_NJ.png"), "SF:mp16": ctx.p("fig", "FigS2_16S_MP.png"),
+                     "SF:chemdot": ctx.d["chemo"] / "FigS_chemotax_dotplot.png"}
+        sc3 = [(lab, txt, sfig_file.get(NUM_TOK.search(lab).group(1) + ":" + NUM_TOK.search(lab).group(2))) for lab, txt in scaps]
+        st3 = list(stabs)
+        affs = cfg.get("affiliations") or [tbc("affiliations")]
+        supplementary_docx(ctx, D, rb, NUMS, title, cfg.get("authors", tbc("authors")), affs,
+                           (f"{ca}, 🖂 {ce}" if ca else ce) or tbc("corresponding author and e-mail"), sc3, st3, dcaps)
+        dataset_s1_genomes(ctx, D, ctx.p("article", f"Dataset_{NUMS['DS:genomes']}_genomes.xlsx"))
+        alignment_pdf_for(ctx, label=f"Dataset {NUMS['DS:aln16']}",
+                          figs=f"Fig. {NUMS['F:ml16']}, Fig. {NUMS['SF:nj16']} and Fig. {NUMS['SF:mp16']}")
+        sub_dir = ctx.p("article", "Figures_and_files_for_submission")
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
+        sub_dir.mkdir()
+        for (c_, k_), stem in FIG_FILES.items():
+            for ext in (".tif", ".png", ".pdf"):
+                src = ctx.p("fig", stem + ext)
+                if src.exists():
+                    shutil.copy(src, sub_dir / f"Fig_{NUMS[c_ + ':' + k_]}{ext}")
+        for src, key in ((ctx.p("rrna", "Dataset_S2_16S_alignment.pdf"), "DS:aln16"),
+                         (ctx.p("rrna", "Dataset_S2_16S_alignment.fasta"), "DS:aln16"),
+                         (ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", "DS:chemmat"),
+                         (ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx", "ST:chemmark"),
+                         (ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", "ST:chemdisc"),
+                         (ctx.d["chemo"] / "Fig_chemotaxonomy.png", "F:chem"),
+                         (ctx.d["chemo"] / "FigS_chemotax_dotplot.png", "SF:chemdot")):
+            if src.exists():
+                pre = "Fig" if key.startswith(("F:", "SF:")) else ("Table" if key.startswith("ST:") else "Dataset")
+                shutil.copy(src, sub_dir / f"{pre}_{NUMS[key]}{src.suffix}")
+        shutil.copy(ctx.p("article", f"Dataset_{NUMS['DS:genomes']}_genomes.xlsx"), sub_dir)
+        pd.DataFrame([{"Item": k_, "Number": v_} for k_, v_ in NUMS.items()]).to_csv(sub_dir / "numbering.tsv", sep="\t", index=False)
+    except Exception as e:
+        log.warning(f"[Article] Matériel supplémentaire : {e}")
+        import traceback
+        log.debug(traceback.format_exc())
 
     # paragraphes « Materials and methods » (repris, avec leurs références, dans le document de méthodologie)
     mpar, inside = [], False
@@ -3912,7 +5434,10 @@ def step_article(ctx):
     doc.add_paragraph("References", style=S("Bibliography"))
     for line in rb.listing():
         P(line, style="Bibliography")
-    out = ctx.p("article", f"Manuscript_IJSEM_{safe_id(ctx.name)}.docx")
+    out = ctx.p("article", f"Manuscript_{J['short']}_{safe_id(ctx.name)}.docx")
+    for old_ in list(ctx.d["article"].glob("Manuscript_*.docx")):
+        if old_.name != out.name:
+            old_.unlink(missing_ok=True)
     doc.save(out)
     for old_ in ctx.d["article"].glob("Manuscrit_IJSEM_*.docx"):
         try:
@@ -3922,8 +5447,17 @@ def step_article(ctx):
     pd.DataFrame({"No.": range(1, len(rb.order) + 1), "Key": rb.order,
                   "Reference": [rb.text(k) for k in rb.order]}).to_csv(ctx.p("article", "Manuscript_references.tsv"), sep="\t", index=False)
     methods_references(ctx, v, methods=(mpar, rb))
+    try:
+        similarity_check(ctx, out)
+    except Exception as e:
+        log.warning(f"[Similarité] contrôle impossible : {e}")
     (ctx.p("article", "README.txt")).write_text(
-        "Manuscript generated automatically following the IJSEM model (MS_H202).\n"
+        f"Manuscript generated automatically for {J['name']} (structure of the IJSEM model MS_H202).\n"
+        f"Instructions to authors: {J['url']}\n"
+        + "".join(f"  - {n_}\n" for n_ in J["notes"]) +
+        "Figures, tables and supplementary items are numbered in their order of first citation in the text "
+        "(00_Infos/numbering.json; renamed copies in Figures_and_files_for_submission/).\n"
+        "Supplementary_material.docx follows the layout of the supplementary file of the model (figures, tables S, datasets).\n"
         f"Mode: {mode} ({'novel species description' if mode == 'novel' else 'reclassification' if mode == 'reclass' else 'genome-based analysis'}).\n"
         "Yellow highlights [TO BE COMPLETED], [TO BE ADAPTED] and [VERIFY] mark the passages to write or check.\n"
         "Figures are provided separately in 06_Figures (PNG, PDF and editable SVG), as required for submission.\n"
@@ -4021,12 +5555,12 @@ def alignment_ids(ctx, gt):
         kind = by.get(r["label"], "")
         tag = "Sanger" if kind == "Sanger" else ("genome" if kind.startswith("Extracted") or not r.get("acc_16S") else r["acc_16S"])
         sp_ = re.sub(r"\s+", "_", str(r["species"]).replace("sp. ", "sp_").replace(".", "").strip())
-        st = re.sub(r"[^\w.\-]+", "_", strain_of(r)).strip("_") if r["role"] != "user" else ""
+        st = re.sub(r"[^\w.\-]+", "_", strain_T(strain_of(r))).strip("_") if r["role"] != "user" else ""
         out[r["id"]] = "__".join(x for x in (sp_, st, tag) if x)
     return out
 
 
-def alignment_pdf_for(ctx):
+def alignment_pdf_for(ctx, label="Dataset S2", figs="Fig. 3, Fig. S1 and Fig. S2"):
     aln = ctx.p("rrna", "Dataset_S2_alignement_16S.fasta")
     if not aln.exists():
         return
@@ -4040,8 +5574,8 @@ def alignment_pdf_for(ctx):
     L = max(len(r.seq) for r in recs)
     out = ctx.p("rrna", "Dataset_S2_16S_alignment.pdf")
     alignment_pdf(aln, ids, out,
-                  title=f"Dataset S2. Multiple sequence alignment of the 16S rRNA gene sequences used to build Fig. 3, "
-                        f"Fig. S1 and Fig. S2 ({len(recs)} taxa).",
+                  title=f"{label}. Multiple sequence alignment of the 16S rRNA gene sequences used to build {figs} "
+                        f"({len(recs)} taxa).",
                   subtitle=f'{len(recs)} sequences, {L} aligned positions. "-" = gap. Sequence identifiers as deposited '
                            f'(accession in the header; "Sanger" = sequence of this study; "genome" = extracted from the genome assembly).')
     ctx.p("rrna", "Alignment_16S.pdf").unlink(missing_ok=True)
@@ -4481,6 +6015,7 @@ def chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries,
         ax.spines[sp_].set_visible(False)
     out = ctx.d["chemo"] / "Fig_chemotaxonomy.png"
     fig.savefig(out, dpi=300, bbox_inches="tight")
+    save_tiff(fig, Path(out))
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
     plt.close(fig)
@@ -4515,6 +6050,7 @@ def chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries,
     ax.text(0, -1.6, f"{q0 or 'query strain'}: ● present  ○ absent;  genera: % of type strains (dot size and colour)", fontsize=6.5)
     out = ctx.d["chemo"] / "FigS_chemotax_dotplot.png"
     fig.savefig(out, dpi=300, bbox_inches="tight")
+    save_tiff(fig, Path(out))
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
     plt.close(fig)
@@ -4572,7 +6108,7 @@ def chemo_texts(ctx, res, tS1, queries, rb):
             absn = [g for g, q in zip(tS1["Gene"], tS1[q0]) if q != "+"]
             Rp.append(f"Strain {ql} carried {len(pres)} of the {len(tS1)} diagnostic marker genes "
                       f"({', '.join('*' + x + '*' for x in pres)}) and lacked {', '.join('*' + x + '*' for x in absn) or 'none'} "
-                      f"(Fig. S1, Table S1). {tbc('markers that separate the closest genera (see TableS2_discriminating_enzymes.xlsx)')}")
+                      f"(Fig. S1, Table S1). {tbc('markers that separate the closest genera (see Table S2)')}")
     else:
         Rp.append(tbc("no annotation of the query strain was provided: add its BV-BRC annotation export"))
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
@@ -4670,7 +6206,7 @@ def step_figures(ctx):
         if tf.exists():
             try:
                 draw_tree(tf, lab16, ctx.p("fig", f"{name}.png"), outgroup=og16, support_kind=kind,
-                          min_support=minsup, title=None, highlight=focal)
+                          min_support=minsup, title=None, highlight=focal, cladogram="_MP" in name)
                 export_itol(tf, gt, ctx.p("fig", f"{name}_pour_iTOL.nwk"), with_16S=True)
                 done.append(name.split("_")[0])
             except Exception as e:
@@ -4693,10 +6229,624 @@ def step_figures(ctx):
         log.warning(f"[Figures] PDF de l'alignement non créé : {e}")
 
 
+# =====================================================================
+#  QUALITÉ DES GÉNOMES (étape qc)
+#  Normes minimales : Chun et al. 2018 ; Riesco & Trujillo 2024 ;
+#  seuils « haute qualité » MIMAG (Bowers et al. 2017) : complétude ≥ 90 %, contamination ≤ 5 %.
+# =====================================================================
+
+QC_DEF = {"completeness_min": 95.0, "contamination_max": 5.0, "contigs_max": 500, "n50_min": 10000, "size_fold_max": 1.5}
+
+
+def qc_th(ctx, k):
+    return float((ctx.cfg.get("qc") or {}).get(k, QC_DEF[k]))
+
+
+def proteins_of(ctx, gid):
+    """Protéines prédites d'un génome (Prodigal), mises en cache dans 10_…/proteins (réutilise FastAAI si possible)."""
+    d = ctx.p("qc", "proteins")
+    d.mkdir(exist_ok=True)
+    out = d / f"{gid}.faa"
+    if out.exists() and out.stat().st_size > 0:
+        return out
+    pdir = ctx.p("ogri", "fastaai", "predicted_proteins")
+    if pdir.exists():
+        for f in pdir.glob(f"{gid}.fasta*"):
+            out.write_bytes(gzip.open(f).read() if f.suffix == ".gz" else f.read_bytes())
+            if out.stat().st_size > 0:
+                return out
+    run(["prodigal", "-i", genome_file(ctx, gid), "-a", out, "-q", "-o", os.devnull])
+    return out
+
+
+def n_proteins(faa):
+    with open(faa) as fh:
+        return sum(1 for line in fh if line.startswith(">"))
+
+
+def qc_marker_hmm(ctx):
+    for d in (Path(ctx.cfg.get("easycgtree_dir", "tools/EasyCGTree")).expanduser(),):
+        d = d if d.is_absolute() else Path(__file__).resolve().parent / d
+        if (d / "HMM" / "bac120.hmm").exists():
+            return d / "HMM" / "bac120.hmm"
+    try:
+        return install_easycgtree(ctx) / "HMM" / "bac120.hmm"
+    except Exception as e:
+        log.warning(f"[QC] Marqueurs bac120 indisponibles : {e}")
+        return None
+
+
+def marker_qc(ctx, gid, hmm):
+    """Estimation complétude/contamination par 120 marqueurs universels à copie unique (bac120, seuils GA).
+    Complétude = marqueurs trouvés / 120 ; contamination ≈ copies supplémentaires / 120 (principe de CheckM)."""
+    faa = proteins_of(ctx, gid)
+    out = ctx.p("qc", "markers", f"{gid}.tbl")
+    out.parent.mkdir(exist_ok=True)
+    if not out.exists():
+        run(["hmmsearch", "--tblout", out, "--noali", "--cut_ga", "--cpu", str(ctx.threads), "-o", os.devnull, hmm, faa])
+    hits = defaultdict(set)
+    for line in open(out):
+        if line.startswith("#") or not line.strip():
+            continue
+        f = line.split()
+        hits[f[2]].add(f[0])
+    n = sum(1 for line in open(hmm) if line.startswith("NAME"))
+    found = len(hits)
+    extra = sum(len(v) - 1 for v in hits.values() if len(v) > 1)
+    return {"markers_found": found, "markers_total": n, "completeness": round(100 * found / n, 1),
+            "contamination": round(100 * extra / n, 1), "qc_method": "bac120 markers (estimate)"}
+
+
+def checkm2_qc(ctx, ids):
+    """CheckM2 si installé avec sa base (variable CHECKM2DB ou config checkm2_db)."""
+    exe = which("checkm2")
+    db = ctx.cfg.get("checkm2_db") or os.environ.get("CHECKM2DB")
+    if not exe or not db or not ids:
+        return {}
+    wd = ctx.p("qc", "checkm2")
+    inp = wd / "input"
+    shutil.rmtree(wd, ignore_errors=True)
+    inp.mkdir(parents=True)
+    for i in ids:
+        shutil.copy(genome_file(ctx, i), inp / f"{i}.fasta")
+    run([exe, "predict", "--threads", str(ctx.threads), "-x", "fasta", "--input", inp, "--output-directory", wd / "out",
+         "--database_path", db, "--force"], log_file=wd / "checkm2.log")
+    rep = pd.read_csv(wd / "out" / "quality_report.tsv", sep="\t")
+    return {r["Name"]: {"completeness": round(float(r["Completeness"]), 1), "contamination": round(float(r["Contamination"]), 1),
+                        "qc_method": "CheckM2"} for _, r in rep.iterrows()}
+
+
+def seq_fingerprint(f):
+    h = []
+    for rec in SeqIO.parse(f, "fasta"):
+        h.append(hashlib.md5(str(rec.seq).upper().encode()).hexdigest())
+    return hashlib.md5("".join(sorted(h)).encode()).hexdigest()
+
+
+def step_qc(ctx):
+    add_user_genomes(ctx)
+    gt = ctx.genome_table()
+    if gt.empty:
+        log.warning("[QC] Aucun génome")
+        return
+    user_ids = list(gt.loc[gt.role == "user", "id"])
+    cm2 = checkm2_qc(ctx, user_ids)
+    hmm = None
+    rows = []
+    ingroup_sizes = []
+    for _, r in gt.iterrows():
+        i = r["id"]
+        f = genome_file(ctx, i)
+        if not f.exists():
+            continue
+        st = fasta_stats(f)
+        row = {"id": i, "label": r.get("label", i), "role": r.get("role", ""), "file": f.name, **st,
+               "completeness": None, "contamination": None, "qc_method": "", "fingerprint": seq_fingerprint(f)}
+        if i in cm2:
+            row.update(cm2[i])
+        elif r.get("role") != "user" and str(r.get("checkm_completeness", "")).strip() not in ("", "nan"):
+            row.update({"completeness": float(r["checkm_completeness"]),
+                        "contamination": float(r["checkm_contamination"] or 0), "qc_method": "NCBI (CheckM)"})
+        else:
+            hmm = hmm or qc_marker_hmm(ctx)
+            if hmm:
+                try:
+                    row.update(marker_qc(ctx, i, hmm))
+                except Exception as e:
+                    log.warning(f"[QC] {i} : estimation impossible ({e})")
+        if r.get("role") == "ingroup":
+            ingroup_sizes.append(st["size_bp"])
+        rows.append(row)
+    med = float(np.median(ingroup_sizes)) if ingroup_sizes else None
+    fp = defaultdict(list)
+    for row in rows:
+        fp[row["fingerprint"]].append(row["id"])
+    cmin, cmax = qc_th(ctx, "completeness_min"), qc_th(ctx, "contamination_max")
+    for row in rows:
+        issues, warns = [], []
+        if row["completeness"] is not None and row["completeness"] < cmin:
+            issues.append(f"completeness {row['completeness']}% < {cmin:g}%")
+        if row["contamination"] is not None and row["contamination"] > cmax:
+            issues.append(f"contamination {row['contamination']}% > {cmax:g}%")
+        if row["contigs"] > qc_th(ctx, "contigs_max"):
+            warns.append(f"{row['contigs']} contigs")
+        if row["n50"] < qc_th(ctx, "n50_min"):
+            warns.append(f"N50 {row['n50']} bp")
+        if med and (row["size_bp"] > qc_th(ctx, "size_fold_max") * med or row["size_bp"] < med / qc_th(ctx, "size_fold_max")):
+            warns.append(f"size {row['size_bp'] / 1e6:.2f} Mb vs genus median {med / 1e6:.2f} Mb")
+        dup = [j for j in fp[row["fingerprint"]] if j != row["id"]]
+        if dup:
+            issues.append("identical sequence content to " + ", ".join(dup))
+        if row["completeness"] is None:
+            warns.append("completeness/contamination not assessed")
+        row["issues"] = "; ".join(issues)
+        row["warnings"] = "; ".join(warns)
+        row["status"] = "problem" if issues else ("warning" if warns else "ok")
+    df = pd.DataFrame(rows).drop(columns=["fingerprint"])
+    df.to_csv(ctx.p("qc", "Genome_quality.tsv"), sep="\t", index=False)
+    with pd.ExcelWriter(ctx.p("qc", "Genome_quality.xlsx")) as xw:
+        out = df.rename(columns={"label": "Strain", "role": "Role", "file": "File", "size_bp": "Size (bp)", "gc": "G+C (mol%)",
+                                 "contigs": "Contigs", "n50": "N50 (bp)", "completeness": "Completeness (%)",
+                                 "contamination": "Contamination (%)", "qc_method": "Method", "status": "Status",
+                                 "issues": "Problems", "warnings": "Warnings"}).drop(columns=["id"])
+        out.to_excel(xw, sheet_name="Genome quality", index=False)
+        pd.DataFrame({"Note": [
+            f"Criteria used: completeness ≥{cmin:g}% and contamination ≤{cmax:g}% (as in the lab's IJSEM manuscripts, "
+            "Riesco & Trujillo 2024; the MIMAG high-quality draft criteria of Bowers et al. 2017 are ≥90% / ≤5%).",
+            "Methods: CheckM2 when installed; NCBI CheckM values for public type-strain assemblies; otherwise an estimate "
+            "from the 120 bacterial single-copy marker genes (bac120, HMMER with gathering thresholds): completeness = markers "
+            "found / 120, contamination = extra copies / 120. The estimate is indicative; confirm borderline genomes with CheckM2.",
+            "Identical sequence content = the same genome supplied twice (check the files in mes_genomes)."]}).to_excel(
+            xw, sheet_name="README", index=False)
+    json.dump(rows, open(ctx.p("qc", "qc_genomes.json"), "w"), indent=1, default=str)
+    bad = df[df.status == "problem"]
+    for _, r in df[df.role == "user"].iterrows():
+        comp = f"{r['completeness']}%" if r["completeness"] is not None else "n.d."
+        log.info(f"[QC] {r['label']} : {r['size_bp'] / 1e6:.2f} Mb, {r['contigs']} contigs, N50 {r['n50']} bp, "
+                 f"complétude {comp} ({r['qc_method'] or '—'}) -> {r['status'].upper()}")
+    for _, r in bad.iterrows():
+        log.warning(f"[QC] PROBLÈME {r['label']} : {r['issues']}")
+    log.info(f"[QC] {len(df)} génomes contrôlés : {int((df.status == 'ok').sum())} OK, "
+             f"{int((df.status == 'warning').sum())} à surveiller, {len(bad)} problème(s) -> {DIRS['qc']}/Genome_quality.xlsx")
+
+
+def qc_load(ctx):
+    f = ctx.p("qc", "qc_genomes.json")
+    return {r["id"]: r for r in json.load(open(f))} if f.exists() else {}
+
+
+# =====================================================================
+#  ANI : FastANI (défaut) ou skani (option ani_tool: skani)
+# =====================================================================
+
+def ani_tool(ctx):
+    t = str(ctx.cfg.get("ani_tool", "fastani")).lower()
+    if t == "skani":
+        if which("skani"):
+            return "skani"
+        try:
+            import pyskani  # noqa
+            return "skani"
+        except Exception:
+            log.warning("[ANI] skani introuvable : FastANI utilisé")
+    return "fastani"
+
+
+def ani_tool_used(ctx):
+    f = ctx.p("infos", "ani_tool.txt")
+    return f.read_text().strip() if f.exists() else "fastani"
+
+
+def run_skani(ctx, queries, refs, out):
+    res = {}
+    if which("skani"):
+        ql, rl = out.with_suffix(".ql"), out.with_suffix(".rl")
+        ql.write_text("\n".join(str(q) for q in queries) + "\n")
+        rl.write_text("\n".join(str(r) for r in refs) + "\n")
+        run(["skani", "dist", "--ql", ql, "--rl", rl, "-t", str(ctx.threads), "-o", out],
+            log_file=ctx.p("ogri", "skani.log"))
+        for r in pd.read_csv(out, sep="\t").itertuples(index=False):
+            res[(genome_id_from_path(r[1]), genome_id_from_path(r[0]))] = float(r[2])
+        return res
+    import pyskani
+    db = pyskani.Database()
+    for r in refs:  # noms = identifiants ; la requête porte un préfixe (pyskani refuse un nom déjà présent)
+        db.sketch(genome_id_from_path(r), *[bytes(rec.seq) for rec in SeqIO.parse(r, "fasta")])
+    lines = []
+    for q in queries:
+        qid = genome_id_from_path(q)
+        for h in db.query("query::" + qid, *[bytes(rec.seq) for rec in SeqIO.parse(q, "fasta")]):
+            res[(qid, h.reference_name)] = round(100 * h.identity, 4)
+            lines.append(f"{h.reference_name}\t{qid}\t{100 * h.identity:.4f}\t{100 * h.reference_fraction:.2f}\t{100 * h.query_fraction:.2f}")
+    out.write_text("Ref_file\tQuery_file\tANI\tAlign_fraction_ref\tAlign_fraction_query\n" + "\n".join(lines) + "\n")
+    return res
+
+
+def run_ani(ctx, queries, refs, out):
+    if ani_tool(ctx) == "skani":
+        return run_skani(ctx, queries, refs, out)
+    return run_fastani(ctx, queries, refs, out)
+
+
+ANI_LIMIT = {"fastani": 75, "skani": 82}
+
+
+# =====================================================================
+#  POCPu : rang du genre (Qin et al. 2014 ; Pauvert, Hitch & Clavel 2025)
+# =====================================================================
+
+def pocpu_pair(ctx, a, b):
+    """POCPu = (C_ab + C_ba) / (T_a + T_b) × 100, correspondances uniques ; DIAMOND blastp --very-sensitive,
+    e-value < 1e-5, identité > 40 %, alignement > 50 % de la protéine requête."""
+    wd = ctx.p("qc", "pocp")
+    wd.mkdir(exist_ok=True)
+    pa, pb = proteins_of(ctx, a), proteins_of(ctx, b)
+
+    def conserved(q, t):
+        db = wd / f"{t.stem}.dmnd"
+        if not db.exists():
+            run(["diamond", "makedb", "--in", t, "-d", db, "--quiet"])
+        out = wd / f"{q.stem}__{t.stem}.tsv"
+        if not out.exists():
+            run(["diamond", "blastp", "-q", q, "-d", db, "-o", out, "--quiet", "--very-sensitive", "--evalue", "1e-5",
+                 "--id", "40", "--query-cover", "50", "--max-target-seqs", "1", "--threads", str(ctx.threads),
+                 "--outfmt", "6", "qseqid", "sseqid"])
+        with open(out) as fh:
+            return len({line.split("\t")[0] for line in fh if line.strip()})
+    ca, cb = conserved(pa, pb), conserved(pb, pa)
+    return round(100 * (ca + cb) / max(n_proteins(pa) + n_proteins(pb), 1), 2)
+
+
+def pocp_queries(ctx, gt):
+    q = list(gt.loc[gt.role == "user", "id"])
+    if "focal" in gt.columns:
+        q += [i for i in gt.loc[gt.focal == "oui", "id"] if i not in q]
+    return q
+
+
+def step_pocp(ctx):
+    if not which("diamond"):
+        log.warning("[POCPu] DIAMOND introuvable : étape ignorée")
+        return
+    gt = ctx.analysis_set()
+    _, aai, _ = load_ogri(ctx)
+    queries = pocp_queries(ctx, gt)
+    if not queries:
+        log.info("[POCPu] Pas de souche étudiée (mode étude du genre) : POCPu non calculé")
+        json.dump({"queries": {}, "reference": []}, open(ctx.p("qc", "pocp.json"), "w"))
+        return
+    k = int(ctx.cfg.get("pocp_n", 5))
+    ing = [i for i in gt.loc[gt.role == "ingroup", "id"] if i not in queries]
+    out = {"queries": {}, "reference": [], "threshold": 50.0, "k": k}
+    refset = set()
+    rows = []
+    for qid in queries:
+        near = sorted(ing, key=lambda j: -(aai_pair(aai, qid, j) if not pd.isna(aai_pair(aai, qid, j)) else 0))[:k]
+        refset.update(near)
+        vals = []
+        for j in near:
+            v = pocpu_pair(ctx, qid, j)
+            vals.append({"ref": j, "POCPu": v, "AAI": aai_pair(aai, qid, j)})
+            rows.append({"Query": qid, "Reference": j, "POCPu (%)": v, "AAI (%)": aai_pair(aai, qid, j)})
+            log.info(f"[POCPu] {qid} vs {j} : {v:.1f} %")
+        out["queries"][qid] = vals
+    refs = sorted(refset)
+    for x in range(len(refs)):
+        for y in range(x + 1, len(refs)):
+            v = pocpu_pair(ctx, refs[x], refs[y])
+            out["reference"].append({"a": refs[x], "b": refs[y], "POCPu": v})
+            rows.append({"Query": refs[x], "Reference": refs[y], "POCPu (%)": v, "AAI (%)": aai_pair(aai, refs[x], refs[y]),
+                         "Note": "between type strains of the genus"})
+    json.dump(out, open(ctx.p("qc", "pocp.json"), "w"), indent=1, default=float)
+    labels = dict(zip(gt["id"], gt["label"]))
+    df = pd.DataFrame(rows)
+    df["Query"] = df["Query"].map(lambda i: labels.get(i, i))
+    df["Reference"] = df["Reference"].map(lambda i: labels.get(i, i))
+    df.to_excel(ctx.p("qc", "POCPu.xlsx"), index=False)
+    if out["reference"]:
+        r = [d["POCPu"] for d in out["reference"]]
+        log.info(f"[POCPu] Entre souches types du genre : {min(r):.1f}–{max(r):.1f} %")
+
+
+
+def pocp_sentence(ctx, qid, fl, G, rb):
+    """Phrase POCPu pour les Résultats (rang du genre)."""
+    P_ = pocp_load(ctx)
+    pv = (P_.get("queries") or {}).get(qid) or []
+    if not pv:
+        return ""
+    vals = [x["POCPu"] for x in pv]
+    ref = [x["POCPu"] for x in P_.get("reference", [])]
+    s = (f" The POCPu values between strain {fl} and the {len(vals)} most closely related type strains ranged from "
+         f"{fnum(min(vals), 1)} to {fnum(max(vals), 1)}%"
+         + (f", compared with {fnum(min(ref), 1)}–{fnum(max(ref), 1)}% between these type strains" if ref else "")
+         + f" {rb.cite('pocp', 'pocpu')}.")
+    if max(vals) < 50 and (not ref or max(vals) < min(ref)):
+        s += (f" These values are below the 50% genus boundary and the range observed within the genus {G}, "
+              f"which suggests that strain {fl} may represent a novel genus [VERIFY: consider the proposal of a novel genus].")
+    return s
+
+def pocp_load(ctx):
+    f = ctx.p("qc", "pocp.json")
+    return json.load(open(f)) if f.exists() else {}
+
+
+# =====================================================================
+#  COHÉRENCE DES PREUVES (étape coherence) : matrice 16S / ANI / AAI / dDDH / POCPu / phylogénie / QC
+# =====================================================================
+
+GENUS_TH = {"aai": 65.0, "r16": 94.5}  # Konstantinidis et al. 2017 (AAI ~65 %) ; Yarza et al. 2014 (16S 94.5 %)
+
+
+def sanger_vs_genome_16S(ctx, i):
+    f_s = ctx.p("rrna", "Sanger_mes_souches", f"{i}.fasta")
+    f_g = ctx.p("rrna", "extraites_des_genomes", f"{i}_16S.fasta")
+    if not f_s.exists() or not f_g.exists():
+        return None
+    s = next(SeqIO.parse(f_s, "fasta")).seq
+    cps = [c.seq for c in SeqIO.parse(f_g, "fasta") if len(c.seq) >= 1000]
+    if not cps:
+        return None
+    return max(pair_identity(s, c)[0] for c in cps)
+
+
+def inside_genus_clade(ctx, qid, gt):
+    """True si la souche est DANS le clade (MRCA) des souches types du genre sur l'arbre du core génome ; None sinon."""
+    try:
+        from Bio import Phylo
+        tf = tree_files(ctx).get("core")
+        if not tf or not Path(tf).exists():
+            return None
+        tree = Phylo.read(str(tf), "newick")
+        names = {t.name: t for t in tree.get_terminals()}
+        og = [i for i in gt.loc[gt.role == "outgroup", "id"] if i in names]
+        if og:
+            tree.root_with_outgroup(names[og[0]])
+        ing = [names[i] for i in gt.loc[gt.role == "ingroup", "id"] if i in names and i != qid]
+        if qid not in names or len(ing) < 2:
+            return None
+        mrca = tree.common_ancestor(ing)
+        return qid in {t.name for t in mrca.get_terminals()}
+    except Exception as e:
+        log.debug(f"[Cohérence] arbre illisible : {e}")
+        return None
+
+
+def evidence_for(ctx, qid, gt):
+    th = ctx.th
+    c = closest_to(ctx, qid, gt)
+    if not c:
+        return None
+    labels = dict(zip(gt["id"], gt["label"]))
+    tool = ani_tool_used(ctx)
+    lim = ANI_LIMIT.get(tool, 75)
+    ev = []
+
+    def add(key, name, value, shown, threshold, species, genus, note=""):
+        ev.append({"key": key, "indicator": name, "value": value, "shown": shown, "threshold": threshold,
+                   "species": species, "genus": genus, "note": note})
+    r16 = c.get("r16")
+    r16 = r16[0] if isinstance(r16, tuple) else r16
+    t16 = float(th.get("rrna16s_species", 98.65))
+    if r16 is not None:
+        add("16S", "16S rRNA gene similarity", r16, f"{r16:.2f}%", f"{t16:g}% (species); {GENUS_TH['r16']:g}% (genus)",
+            "same?" if r16 >= t16 else "distinct", "distinct?" if r16 < GENUS_TH["r16"] else "same",
+            "16S alone cannot separate closely related species" if r16 >= t16 else "")
+    a = c.get("ANI")
+    ta = float(th.get("ani_species", 95))
+    if a is None or pd.isna(a):
+        add("ANI", f"ANI ({'skani' if tool == 'skani' else 'FastANI'})", None, f"< {lim}%", f"{ta:g}–96%", "distinct", "",
+            f"below the detection limit of {'skani' if tool == 'skani' else 'FastANI'}")
+    else:
+        sp = "same" if a >= 96 else ("grey" if a >= ta else "distinct")
+        isb = tuple(sorted((qid, c["ref"]))) in anib_pairs(ctx)
+        add("ANI", "ANI (ANIb, BLASTN)" if isb else f"ANI ({'skani' if tool == 'skani' else 'FastANI'})", a, f"{a:.2f}%",
+            f"{ta:g}–96%", sp, "", "grey zone (95–96%): dDDH decides" if sp == "grey" else
+            ("below the FastANI/skani detection limit: ANIb value" if isb else ""))
+    b = c.get("AAI")
+    tb = float(th.get("aai_species", 95))
+    if b is not None and not pd.isna(b):
+        add("AAI", "AAI", b, f"{b:.2f}%", f"{tb:g}% (species); ~{GENUS_TH['aai']:g}% (genus)",
+            "same?" if b >= tb else "distinct", "distinct?" if b < GENUS_TH["aai"] else "same")
+    d = c.get("dDDH")
+    td, tsub = float(th.get("dddh_species", 70)), float(th.get("dddh_subspecies", 79))
+    if d is None:
+        add("dDDH", "dDDH (TYGS, d4)", None, "pending", f"{td:g}%", "pending", "", "submit to TYGS and integrate the results")
+    else:
+        add("dDDH", "dDDH (TYGS, d4)", d, c.get("dDDH_txt") or f"{d:.1f}%", f"{td:g}% (subspecies {tsub:g}%)",
+            "same" if d >= td else "distinct", "", "same species, possibly distinct subspecies" if td <= d < tsub else "")
+    P = pocp_load(ctx)
+    pv = (P.get("queries") or {}).get(qid) or []
+    if pv:
+        best = max(pv, key=lambda x: x["POCPu"])
+        refv = [x["POCPu"] for x in P.get("reference", [])]
+        lo = min(refv) if refv else None
+        below = best["POCPu"] < 50 and (lo is None or best["POCPu"] < lo)
+        add("POCPu", "POCPu (genus)", best["POCPu"], f"{best['POCPu']:.1f}%",
+            "50%" + (f"; within genus {min(refv):.1f}–{max(refv):.1f}%" if refv else ""),
+            "", "distinct?" if below else "same", f"highest value, with {labels.get(best['ref'], best['ref'])}")
+    ins = inside_genus_clade(ctx, qid, gt)
+    if ins is not None:
+        add("tree", "Core-genome phylogeny", None, "inside the genus clade" if ins else "outside the genus clade", "—",
+            "", "same" if ins else "distinct?")
+    Q = qc_load(ctx).get(qid)
+    if Q:
+        add("QC", "Genome quality", Q.get("completeness"),
+            (f"{Q['completeness']}% complete, {Q['contamination']}% contamination" if Q.get("completeness") is not None
+             else "not assessed"), f"≥{qc_th(ctx, 'completeness_min'):g}% / ≤{qc_th(ctx, 'contamination_max'):g}%", "", "", Q.get("issues") or Q.get("warnings") or "")
+    s16 = sanger_vs_genome_16S(ctx, qid)
+    if s16 is not None:
+        add("16Scheck", "Sanger 16S vs genome 16S", s16, f"{s16:.2f}%", "≥99.5%", "", "",
+            "" if s16 >= 99.5 else "the Sanger sequence and the genome may not come from the same strain")
+    return {"id": qid, "label": labels.get(qid, qid), "closest": c["ref"], "closest_label": labels.get(c["ref"], c["ref"]),
+            "evidence": ev}
+
+
+def verdict_of(E):
+    ev = E["evidence"]
+    sp = [e["species"] for e in ev if e["species"]]
+    gn = [e["genus"] for e in ev if e["genus"]]
+    conflicts, notes = [], []
+    get = {e["key"]: e for e in ev}
+    if "ANI" in get and "dDDH" in get and get["dDDH"]["species"] not in ("pending",):
+        a_same = get["ANI"]["species"] in ("same", "grey")
+        d_same = get["dDDH"]["species"] == "same"
+        if a_same != d_same:
+            conflicts.append("ANI and dDDH disagree on the species boundary: inspect the grey zone and genome quality")
+    if get.get("16S", {}).get("species") == "same?" and get.get("ANI", {}).get("species") == "distinct":
+        notes.append("16S similarity is above 98.65% but ANI separates the strains: expected for close species")
+    q = get.get("QC")
+    if q and ("contamination" in (q.get("note") or "") or "identical" in (q.get("note") or "") or "completeness" in (q.get("note") or "")):
+        conflicts.append("genome quality problem: " + q["note"])
+    c16 = get.get("16Scheck")
+    if c16 and c16["value"] is not None and c16["value"] < 99.5:
+        conflicts.append("Sanger and genome 16S differ: possible mix-up of strains")
+    sp_same = sum(1 for s in sp if s in ("same",))
+    sp_dist = sum(1 for s in sp if s == "distinct")
+    g_dist = sum(1 for g in gn if g == "distinct?")
+    g_same = sum(1 for g in gn if g == "same")
+    pending = [e["indicator"] for e in ev if e["species"] == "pending"]
+    if sp_same and not sp_dist:
+        code, text = "member", f"same species as {E['closest_label']}"
+    elif sp_dist and g_dist >= 2 and g_dist > g_same:
+        code, text = "novel_genus", "novel genus probable"
+    elif sp_dist and not sp_same:
+        code, text = "novel_species", f"novel species (closest: {E['closest_label']})"
+    else:
+        code, text = "inconclusive", "inconclusive: the indicators disagree"
+    if conflicts and code != "inconclusive":
+        text += " — check the conflicts"
+    agree = sp_dist if code.startswith("novel") else sum(1 for s in sp if s in ("same", "same?", "grey"))
+    return {"code": code, "text": text, "agree": agree, "total": len([s for s in sp if s not in ("pending",)]),
+            "genus_distinct": g_dist, "genus_same": g_same, "pending": pending, "conflicts": conflicts, "notes": notes}
+
+
+def step_coherence(ctx):
+    gt = ctx.analysis_set()
+    if not ctx.p("ogri", "ANI_matrice.tsv").exists():
+        log.warning("[Cohérence] ANI non calculée : étape ignorée")
+        return
+    queries = pocp_queries(ctx, gt)
+    res = []
+    for qid in queries:
+        E = evidence_for(ctx, qid, gt)
+        if not E:
+            continue
+        E["verdict"] = verdict_of(E)
+        res.append(E)
+        v = E["verdict"]
+        log.info(f"[Cohérence] {E['label']} : {v['text']} ({v['agree']}/{v['total']} indices concordants"
+                 + (f", en attente : {', '.join(v['pending'])}" if v["pending"] else "") + ")")
+        for cf in v["conflicts"]:
+            log.warning(f"[Cohérence]   conflit : {cf}")
+    json.dump(res, open(ctx.p("qc", "coherence.json"), "w"), indent=1, default=float)
+    if not res:
+        log.info("[Cohérence] Pas de souche étudiée : rapport non produit")
+        return
+    rows = []
+    for E in res:
+        for e in E["evidence"]:
+            rows.append({"Strain": E["label"], "Compared with": E["closest_label"], "Indicator": e["indicator"],
+                         "Value": e["shown"], "Threshold": e["threshold"], "Species level": e["species"],
+                         "Genus level": e["genus"], "Note": e["note"]})
+    summ = [{"Strain": E["label"], "Verdict": E["verdict"]["text"], "Code": E["verdict"]["code"],
+             "Concordant indicators": f"{E['verdict']['agree']}/{E['verdict']['total']}",
+             "Pending": ", ".join(E["verdict"]["pending"]), "Conflicts": " | ".join(E["verdict"]["conflicts"]),
+             "Notes": " | ".join(E["verdict"]["notes"])} for E in res]
+    with pd.ExcelWriter(ctx.p("qc", "Consistency_report.xlsx")) as xw:
+        pd.DataFrame(summ).to_excel(xw, sheet_name="Verdict", index=False)
+        pd.DataFrame(rows).to_excel(xw, sheet_name="Evidence matrix", index=False)
+    try:
+        coherence_docx(ctx, res)
+    except Exception as e:
+        log.warning(f"[Cohérence] Document Word non créé : {e}")
+    log.info(f"[Cohérence] Rapport -> {DIRS['qc']}/Consistency_report.xlsx / .docx")
+
+
+def coherence_docx(ctx, res):
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+    doc = Document()
+    st = doc.styles["Normal"]
+    st.font.name = "Calibri"
+    st.font.size = Pt(10.5)
+    doc.add_heading("Consistency report — taxonomic evidence", 0)
+    doc.add_paragraph(f"{ctx.name} · {dt.date.today().strftime('%d %B %Y')} · TAXOGENOMICS v{VERSION}")
+    lab = {"same": "same species", "same?": "same species possible", "grey": "grey zone", "distinct": "distinct",
+           "distinct?": "distinct genus suggested", "pending": "pending", "": ""}
+    for E in res:
+        v = E["verdict"]
+        doc.add_heading(E["label"], 1)
+        p = doc.add_paragraph()
+        r = p.add_run(f"Verdict: {v['text']}")
+        r.bold = True
+        doc.add_paragraph(f"{v['agree']} of {v['total']} species-level indicators concordant"
+                          + (f"; pending: {', '.join(v['pending'])}" if v["pending"] else "") + f". Closest type strain: {E['closest_label']}.")
+        t = doc.add_table(rows=1, cols=5)
+        t.style = "Light Grid Accent 1"
+        for k, h in enumerate(["Indicator", "Value", "Threshold", "Reading", "Note"]):
+            t.rows[0].cells[k].text = h
+        for e in E["evidence"]:
+            c = t.add_row().cells
+            c[0].text, c[1].text, c[2].text = e["indicator"], str(e["shown"]), e["threshold"]
+            c[3].text = " / ".join(x for x in (("species: " + lab.get(e["species"], e["species"])) if e["species"] else "",
+                                               ("genus: " + lab.get(e["genus"], e["genus"])) if e["genus"] else "") if x)
+            c[4].text = e["note"]
+        for cf in v["conflicts"]:
+            p = doc.add_paragraph(style="List Bullet")
+            rr = p.add_run("Conflict: " + cf)
+            rr.font.color.rgb = RGBColor(0xB4, 0x23, 0x18)
+        for n in v["notes"]:
+            doc.add_paragraph("Note: " + n, style="List Bullet")
+    doc.add_heading("Thresholds and sources", 1)
+    for s in ["Species: ANI 95–96% (Jain et al. 2018), dDDH 70% (Meier-Kolthoff et al. 2013), 16S rRNA 98.65% (Kim et al. 2014).",
+              "Genus (indicative): AAI ~65% (Konstantinidis et al. 2017), POCP/POCPu 50% (Qin et al. 2014; Pauvert et al. 2025), "
+              "16S rRNA 94.5% (Yarza et al. 2014), position on the core-genome tree.",
+              "Genome quality: completeness ≥90%, contamination ≤5% (Bowers et al. 2017; Riesco & Trujillo 2024)."]:
+        doc.add_paragraph(s, style="List Bullet")
+    doc.save(ctx.p("qc", "Consistency_report.docx"))
+
+
+def coherence_load(ctx):
+    f = ctx.p("qc", "coherence.json")
+    return json.load(open(f)) if f.exists() else []
+
+
+# =====================================================================
+#  FICHE DE VERSION DE L'ANALYSE (reproductibilité)
+# =====================================================================
+
+def write_manifest(ctx):
+    def sha(f):
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for ch in iter(lambda: fh.read(1 << 20), b""):
+                h.update(ch)
+        return h.hexdigest()
+    steps = {s: dt.datetime.fromtimestamp(ctx.done_flag(s).stat().st_mtime).isoformat(timespec="seconds")
+             for s in STEPS if ctx.is_done(s)}
+    vf = ctx.p("infos", "versions_outils.tsv")
+    versions = pd.read_csv(vf, sep="\t", header=None, index_col=0)[1].to_dict() if vf.exists() else {}
+    inputs = [{"file": f.name, "bytes": f.stat().st_size, "sha256": sha(f)} for f in sorted(user_genome_dir(ctx).glob("*"))
+              if f.is_file()] if user_genome_dir(ctx).exists() else []
+    gt = ctx.genome_table()
+    keys = ["thresholds", "ani_tool", "n_closest", "bootstrap", "core_hmm", "core_tree", "core_tree_app", "core_trim",
+            "chemotax_genera", "pocp_n", "qc", "articles_scope", "heatmap_decimals"]
+    man = {"pipeline_version": VERSION, "written": dt.datetime.now().isoformat(timespec="seconds"), "lpsn_url": ctx.url,
+           "taxon": ctx.name, "rank": ctx.rank, "settings": {k: ctx.cfg.get(k) for k in keys if k in ctx.cfg},
+           "ani_tool_used": ani_tool_used(ctx), "steps_completed": steps,
+           "data_retrieved": {"LPSN": steps.get("lpsn"), "NCBI genomes": steps.get("genomes"), "16S": steps.get("rrna16s"),
+                              "Europe PMC": steps.get("articles")},
+           "genomes": [{"id": r["id"], "role": r.get("role", ""), "assembly": r.get("assembly", ""), "label": r.get("label", "")}
+                       for _, r in gt.iterrows()] if not gt.empty else [],
+           "user_inputs": inputs, "tool_versions": versions}
+    json.dump(man, open(ctx.p("infos", "Run_manifest.json"), "w"), indent=1, ensure_ascii=False, default=str)
+
+
 STEP_FUNCS = {"lpsn": step_lpsn, "genomes": step_genomes, "rrna16s": step_rrna16s, "articles": step_articles,
-              "ani": step_ani, "trees16s": step_trees16s, "coretree": step_coretree, "chemotax": step_chemotax, "tygs": step_tygs,
+              "ani": step_ani, "pocp": step_pocp, "qc": step_qc, "coherence": step_coherence, "trees16s": step_trees16s, "coretree": step_coretree, "chemotax": step_chemotax, "tygs": step_tygs,
               "figures": step_figures, "tables": step_tables, "article": step_article}
-ALWAYS_RERUN = {"tygs", "figures", "tables", "article"}  # dépendent des résultats TYGS déposés à la main
+ALWAYS_RERUN = {"tygs", "coherence", "figures", "tables", "article"}  # dépendent des résultats TYGS déposés à la main
 
 
 def check_tools():
@@ -4758,10 +6908,10 @@ def main():
                 log.info(f"[Mes génomes] Groupe externe reconnu : {f_.name}")
         if ctx.is_done("genomes"):
             log.info("[Mes génomes] Changement détecté : les analyses vont être refaites avec ces génomes")
-            for st_ in ("rrna16s", "ani", "trees16s", "coretree"):
+            for st_ in ("qc", "rrna16s", "ani", "pocp", "trees16s", "coretree"):
                 ctx.done_flag(st_).unlink(missing_ok=True)
             if a.steps != "all":
-                steps = list(dict.fromkeys(["ani", "rrna16s", "trees16s", "coretree"] + steps))
+                steps = list(dict.fromkeys(["qc", "ani", "pocp", "rrna16s", "trees16s", "coretree"] + steps))
                 steps = [x for x in STEPS if x in steps]
         sigf.write_text(sig)
     sigchf = ctx.p("infos", ".signature_chemotax")
@@ -4773,6 +6923,21 @@ def main():
         if a.steps != "all":
             steps = [x for x in STEPS if x in set(steps) | {"chemotax"}]
     sigchf.write_text(sigch)
+    siggf = ctx.p("infos", ".signature_genomes")
+    sigg = json.dumps({"outgroup": ctx.cfg.get("outgroup", "auto"), "source": ctx.cfg.get("assembly_source", "genbank"),
+                       **({"extra": extra_lpsn_urls(ctx)} if extra_lpsn_urls(ctx) else {})},
+                      sort_keys=True, default=str)
+    if siggf.exists() and sigg != siggf.read_text() and ctx.is_done("genomes"):
+        log.info("[Génomes] Liens LPSN, groupe externe ou source des assemblages modifiés : liste et analyses refaites")
+        try:
+            extra_changed = json.loads(siggf.read_text()).get("extra") != json.loads(sigg).get("extra")
+        except Exception:
+            extra_changed = True
+        for st_ in (STEPS if extra_changed else STEPS[1:]):
+            ctx.done_flag(st_).unlink(missing_ok=True)
+        if a.steps != "all":
+            steps = [x for x in STEPS if x in set(steps) | set(STEPS if extra_changed else STEPS[1:])]
+    siggf.write_text(sigg)
     sigcf = ctx.p("infos", ".signature_core")
     sigc = json.dumps(core_settings(ctx), sort_keys=True)
     if sigc != (sigcf.read_text() if sigcf.exists() else sigc):
@@ -4804,13 +6969,18 @@ def main():
             status = STEP_FUNCS[s](ctx)
         except Exception as e:
             log.exception(f"Étape {s} en échec : {e}")
-            if s in ("articles", "coretree", "chemotax", "tygs", "figures"):
+            if s in ("articles", "qc", "pocp", "coretree", "chemotax", "tygs", "coherence", "figures"):
                 log.warning(f"On continue sans l'étape {s}.")
                 continue
             sys.exit(1)
         if status != "pending":
             ctx.mark_done(s)
         log.info(f"    ({time.time() - t0:.0f} s)")
+    try:
+        tool_versions(ctx)
+        write_manifest(ctx)
+    except Exception as e:
+        log.warning(f"Fiche de version non écrite : {e}")
     log.info(f"=== Terminé. Résultats dans : {ctx.base}")
 
 
