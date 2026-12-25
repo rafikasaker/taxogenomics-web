@@ -312,9 +312,14 @@ def lpsn_species_record(ctx, slug):
         rec["publication_doi"] = d_.group(1) if d_ else ""
     if vp and not rec.get("publication_text"):
         rec["publication_text"] = clean_html(vp.group(1).split("<a ")[0])
+    return lpsn_record_row(rec, syn, notes, tygs.group(1) if tygs else "", f"{LPSN}/species/{slug}")
+
+
+def lpsn_record_row(rec, syn="", notes="", tygs_id="", url=""):
+    """Fiche LPSN (JSON de la page ou de l'API officielle) -> ligne de especes_LPSN.tsv."""
     acc16 = ""
     for mol in rec.get("molecules", []) or []:
-        if "16S" in mol.get("kind", ""):
+        if "16S" in str(mol.get("kind", "")):
             acc16 = mol.get("identifier", "")
             break
     return {
@@ -330,9 +335,73 @@ def lpsn_species_record(ctx, slug):
         "nomenclatural_status": rec.get("nomenclatural_status", "") or "",
         "lpsn_synonyms": syn,
         "lpsn_notes": notes,
-        "tygs_homotypic_id": tygs.group(1) if tygs else "",
-        "lpsn_url": f"{LPSN}/species/{slug}",
+        "tygs_homotypic_id": tygs_id,
+        "lpsn_url": url or rec.get("lpsn_address", ""),
     }
+
+
+class LpsnApi:
+    """API officielle du LPSN (https://api.lpsn.dsmz.de) : compte gratuit obligatoire. Identifiants lus dans les
+    variables d'environnement LPSN_API_USER / LPSN_API_PASSWORD (secrets GitHub, jamais dans le code ni dans config.yaml
+    partagé). Sans identifiants, le pipeline lit les pages et fiches JSON du site LPSN comme avant."""
+    TOKEN_URL = "https://sso.dsmz.de/auth/realms/dsmz/protocol/openid-connect/token"
+    BASE = "https://api.lpsn.dsmz.de/"
+
+    def __init__(self, cfg):
+        self.user = os.environ.get("LPSN_API_USER") or cfg.get("lpsn_api_user") or ""
+        self.pw = os.environ.get("LPSN_API_PASSWORD") or cfg.get("lpsn_api_password") or ""
+        self.tok, self.exp, self.ok = None, 0, bool(self.user and self.pw)
+
+    def _token(self):
+        if self.tok and time.time() < self.exp - 60:
+            return self.tok
+        r = requests.post(self.TOKEN_URL, data={"grant_type": "password", "client_id": "api.lpsn.public",
+                                                "username": self.user, "password": self.pw}, timeout=60)
+        r.raise_for_status()
+        js = r.json()
+        self.tok, self.exp = js["access_token"], time.time() + int(js.get("expires_in", 300))
+        return self.tok
+
+    def get(self, path):
+        url = path if path.startswith("http") else self.BASE + path.lstrip("/")
+        for k in range(4):
+            r = requests.get(url, headers={"Accept": "application/json", "Authorization": f"Bearer {self._token()}"}, timeout=120)
+            if r.status_code == 401:
+                self.tok = None
+                continue
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(5 * (k + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
+        raise RuntimeError(f"API LPSN : pas de réponse ({url})")
+
+    def search_ids(self, **params):
+        q = "&".join(f"{k.replace('_', '-')}={v}" for k, v in params.items())
+        res, ids = self.get("advanced_search?" + q), []
+        while res:
+            ids += [str(i) for i in res.get("results", [])]
+            res = self.get(res["next"]) if res.get("next") else None
+        return ids
+
+    def fetch(self, ids):
+        out = []
+        for k in range(0, len(ids), 100):
+            res = self.get("fetch/" + ";".join(ids[k:k + 100])).get("results", [])
+            out += [x for x in (res.values() if isinstance(res, dict) else res) if isinstance(x, dict)]
+        return out
+
+    def genus_species(self, genus):
+        """Toutes les espèces du genre (noms corrects et synonymes) ; synonymes regroupés sous le nom correct."""
+        recs = self.fetch(self.search_ids(taxon_name=genus, category="species"))
+        recs = [r for r in recs if str(r.get("monomial", "")).lower() == genus.lower()]
+        by_id = {str(r.get("id")): r for r in recs}
+        syn = defaultdict(list)
+        for r in recs:
+            cid = str(r.get("lpsn_correct_name_id", r.get("id")))
+            if cid != str(r.get("id")):
+                syn[cid].append(f"{r.get('full_name', '')} {r.get('authority', '')}".strip())
+        return recs, by_id, syn
 
 
 def _lpsn_slug(u):
@@ -418,7 +487,36 @@ def step_lpsn(ctx):
     pd.DataFrame(ginfo).to_csv(ctx.p("infos", "genres_LPSN.tsv"), sep="\t", index=False)
 
     rows = []
+    api = LpsnApi(ctx.cfg)
+    api_done = set()
+    if api.ok:
+        focal_l = {f.lower() for f in focal}
+        for g in genus_pages:
+            try:
+                recs, by_id, syn = api.genus_species(g.capitalize())
+            except Exception as e:
+                log.warning(f"[LPSN] API indisponible pour {g.capitalize()} ({type(e).__name__}) : lecture du site à la place")
+                continue
+            n_ok = 0
+            for r in recs:
+                rid = str(r.get("id"))
+                correct = str(r.get("lpsn_correct_name_id", rid)) == rid
+                is_focal = str(r.get("full_name", "")).lower() in focal_l
+                if not correct and not is_focal and not ctx.cfg.get("include_lpsn_synonyms"):
+                    continue
+                if not r.get("validly_published") and not ctx.cfg.get("include_not_valid", False) and not is_focal:
+                    continue
+                if is_focal and not correct:
+                    log.info(f"[LPSN] {r.get('full_name')} : {r.get('lpsn_taxonomic_status', 'synonyme')} selon le LPSN, gardée car espèce focale")
+                row = lpsn_record_row(r, "; ".join(syn.get(rid, [])))
+                row["genus"] = g.capitalize()
+                rows.append(row)
+                n_ok += 1
+            api_done.add(g)
+            log.info(f"[LPSN] {g.capitalize()} : {len(recs)} noms d'espèces via l'API officielle, {n_ok} retenus")
     for g, pg in genus_pages.items():
+        if g in api_done:
+            continue
         children = [r for r in lpsn_child_table(pg) if r["kind"] == "species"]
         if not children:
             children = [{"slug": s, "taxonomic_status": "", "nomenclatural_status": ""} for s in lpsn_child_links(pg, "species")]
