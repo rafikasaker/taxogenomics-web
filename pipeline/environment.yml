@@ -16,6 +16,7 @@ dependencies:
   - prodigal
   - hmmer
   - diamond
+  - blast          # 16S contre les souches types (genre déduit, genres voisins) ; ANI des paires éloignées
   - trimal
   - fasttree
   - biopython

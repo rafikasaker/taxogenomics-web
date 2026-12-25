@@ -6150,6 +6150,16 @@ def chemo_counts_export(path, ecmaps):
             if pid in CHEMO_PATHWAYS and ec:
                 cnt[f"{pid}|{str(ec).strip().rstrip('.')}"] += 1
         return cnt
+    ec_col = next((cols[k] for k in ("ec_number", "ec", "ec_numbers", "ec_no") if k in cols), None)
+    if ec_col:  # colonne EC sans préfixe (Prokka, Bakta, RAST)
+        rx0 = re.compile(r"(\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-))")
+        for v_ in df[ec_col]:
+            for ec in set(rx0.findall(str(v_))):
+                for pid, ecs in ecmaps.items():
+                    if ec in ecs:
+                        cnt[f"{pid}|{ec}"] += 1
+        if cnt:
+            return cnt
     rx = re.compile(r"EC[\s:]*(\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-))")
     for _, r in df.iterrows():
         for ec in set(rx.findall(" ".join(map(str, r.values)))):
@@ -6177,6 +6187,185 @@ def conf_ellipse(ax, pts, color):
     ax.add_patch(Ellipse(pts.mean(0), w, h, angle=ang, color=color, alpha=0.2, lw=0))
 
 
+# =====================================================================
+#  16S CONTRE LES SOUCHES TYPES (base NCBI 16S_ribosomal_RNA, BLAST local)
+# =====================================================================
+DB16S_URL = "https://ftp.ncbi.nlm.nih.gov/blast/db/16S_ribosomal_RNA.tar.gz"
+FASTA_RX = re.compile(r"\.(fasta|fa|fna|fas)(\.gz)?$", re.I)
+
+
+def db16s(cfg):
+    """Base BLAST des 16S de souches types (NCBI), téléchargée une fois dans le cache (≈ 75 Mo)."""
+    root = Path(cfg.get("cache_dir") or (Path.home() / ".cache" / "taxogenomics")).expanduser()
+    d = root / "16S_ribosomal_RNA"
+    db = d / "16S_ribosomal_RNA"
+    if not (d / "16S_ribosomal_RNA.nsq").exists() or time.time() - (d / "16S_ribosomal_RNA.nsq").stat().st_mtime > 60 * 86400:
+        import tarfile
+        d.mkdir(parents=True, exist_ok=True)
+        tgz = d / "16S.tar.gz"
+        with requests.get(DB16S_URL, stream=True, timeout=300, headers=UA) as r:
+            r.raise_for_status()
+            with open(tgz, "wb") as fh:
+                for ch in r.iter_content(1 << 20):
+                    fh.write(ch)
+        with tarfile.open(tgz) as tf:
+            tf.extractall(d)
+        tgz.unlink()
+    return db
+
+
+def genome_16S_seq(fasta):
+    """Copie 16S la plus longue d'un génome (barrnap, coordonnées GFF), ou None."""
+    if not which("barrnap"):
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(fasta)
+        if str(src).endswith(".gz"):
+            plain = Path(td) / "g.fasta"
+            plain.write_bytes(gzip.open(src).read())
+            src = plain
+        r = subprocess.run(["barrnap", "--kingdom", "bac", "--quiet", str(src)], capture_output=True, text=True, timeout=900)
+        best = None
+        for line in r.stdout.splitlines():
+            f = line.split("\t")
+            if len(f) >= 9 and "16S" in f[8]:
+                st, en = int(f[3]), int(f[4])
+                if best is None or en - st > best[2] - best[1]:
+                    best = (f[0], st, en, f[6])
+        if not best:
+            return None
+        for rec in SeqIO.parse(str(src), "fasta"):
+            if rec.id == best[0]:
+                sq = rec.seq[best[1] - 1:best[2]]
+                sq = str(sq.reverse_complement() if best[3] == "-" else sq)
+                return sq if len(sq) >= 1000 else None
+    return None
+
+
+def blast16s(cfg, seq, nmax=500):
+    """BLAST d'une séquence 16S contre les souches types : [(genre, espèce, identité %, longueur alignée)]."""
+    if not (seq and which("blastn")):
+        return []
+    db = db16s(cfg)
+    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as fh:
+        fh.write(">q\n" + seq + "\n")
+        q = fh.name
+    r = subprocess.run(["blastn", "-query", q, "-db", str(db), "-outfmt", "6 sacc stitle pident length bitscore",
+                        "-max_target_seqs", str(nmax), "-max_hsps", "1"], capture_output=True, text=True, timeout=600)
+    os.unlink(q)
+    hits = []
+    for line in r.stdout.splitlines():
+        acc, title, pid, ln, bit = line.split("\t")
+        w = title.replace("[", "").replace("]", "").split()
+        if len(w) < 2 or w[0].lower() in ("uncultured", "candidatus", "bacterium") or not w[0][:1].isupper():
+            continue
+        if int(ln) < 0.8 * len(seq):
+            continue
+        hits.append((w[0], " ".join(w[:2]), float(pid), int(ln), float(bit)))
+    hits.sort(key=lambda h: -h[4])
+    return [h[:4] for h in hits]
+
+
+def resolve_lpsn_auto(cfg):
+    """Pas de lien LPSN : genre déduit de vos génomes (nom du fichier, organisme NCBI des souches déposées, puis BLAST
+    de leur 16S contre les souches types). Renvoie le lien LPSN du genre."""
+    from collections import Counter
+    votes, why = Counter(), []
+    d = Path(cfg.get("user_genomes_dir", "mes_genomes")).expanduser()
+    for st in cfg.get("user_accession_strains") or []:
+        acc = re.sub(r"\s+", "", str((st or {}).get("assembly", ""))).upper()
+        g = None
+        if re.match(r"^GC[AF]_\d+", acc):
+            try:
+                js = requests.get(f"{NCBI_DS}/genome/accession/{acc}/dataset_report", headers=UA, timeout=60).json()
+                org = js["reports"][0]["organism"]["organism_name"]
+                g = org.replace("[", "").split()[0]
+                why.append(f"{acc} : organisme NCBI « {org} »")
+            except Exception:
+                pass
+        if not g and str((st or {}).get("name", "")).strip():
+            g = str(st["name"]).split()[0]
+        if g and g[0].isupper() and g.lower() not in ("unclassified", "bacterium"):
+            votes[g.capitalize()] += 1
+    files = [f for f in (sorted(d.iterdir()) if d.exists() else []) if f.is_file() and FASTA_RX.search(f.name)
+             and not f.name.upper().startswith("OUTGROUP_") and not re.search(r"_16S\.", f.name, re.I)]
+    for f in files:
+        tok = re.split(r"[_\s.\-]+", f.name)[0]
+        g = None
+        if re.match(r"^[A-Z][a-z]{3,}$", tok):
+            try:
+                r = requests.get(f"https://lpsn.dsmz.de/genus/{tok.lower()}", headers=UA, timeout=30)
+                if r.status_code == 200 and "genus" in r.text.lower():
+                    g = tok
+                    why.append(f"{f.name} : genre « {tok} » lu dans le nom du fichier (existe dans LPSN)")
+            except Exception:
+                pass
+        if not g:
+            seq = genome_16S_seq(f)
+            hits = blast16s(cfg, seq, 50) if seq else []
+            if hits:
+                g = hits[0][0]
+                why.append(f"{f.name} : 16S la plus proche = {hits[0][1]} ({hits[0][2]:.2f} %)")
+        if g:
+            votes[g] += 1
+    if not votes:
+        sys.exit("Aucun lien LPSN et genre impossible à déduire de vos génomes : indiquez un lien LPSN.")
+    genus = votes.most_common(1)[0][0]
+    url = f"https://lpsn.dsmz.de/genus/{genus.lower()}"
+    print(f"[LPSN] Aucun lien fourni : genre déduit de vos génomes = {genus} -> {url}")
+    for w in why:
+        print("   - " + w)
+    if len(votes) > 1:
+        print(f"   (vos génomes désignent plusieurs genres : {dict(votes)} ; le plus fréquent est retenu)")
+    root = Path(cfg.get("output_root", ".")).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "RESOLVED_LPSN.txt").write_text(url + "\n")
+    return url
+
+
+def chemo_auto_genera(ctx, target, gt, n_genera=4):
+    """Genres voisins les plus proches pour la chimiotaxonomie : BLAST de la 16S de votre souche (sinon d'une souche type
+    du genre étudié) contre les 16S de souches types ; les genres sont classés par meilleure identité."""
+    rows = list(gt[gt.role == "user"].itertuples()) + list(gt[(gt.role == "ingroup") & (gt.get("focal", "") == "oui")].itertuples()) \
+        + list(gt[gt.role == "ingroup"].itertuples())
+    seq, src = None, ""
+    for r in rows:
+        try:
+            seq = genome_16S_seq(genome_file(ctx, r.id))
+        except Exception:
+            seq = None
+        if seq:
+            src = r.label if hasattr(r, "label") else r.species
+            break
+    if not seq:
+        log.warning("[Chimio] Détection automatique des genres voisins impossible (pas de 16S extraite)")
+        return []
+    best = {}
+    for g, sp_, pid, ln in blast16s(ctx.cfg, seq, 1000):
+        if g != target and g not in best:
+            best[g] = (pid, sp_)
+    out = sorted(best, key=lambda g: -best[g][0])[:n_genera]
+    log.info(f"[Chimio] Genres voisins détectés automatiquement (16S de {src}) : "
+             + ", ".join(f"{g} ({best[g][0]:.2f} % avec {best[g][1]})" for g in out))
+    pd.DataFrame([{"Genus": g, "Best 16S identity (%)": round(best[g][0], 2), "Closest type strain": best[g][1]}
+                  for g in sorted(best, key=lambda g: -best[g][0])[:15]]).to_csv(
+        ctx.d["chemo"] / "auto_neighbour_genera.tsv", sep="\t", index=False)
+    return out
+
+
+def chemo_ref_annotation_files(ctx):
+    """Annotations fournies pour des souches de référence absentes de BV-BRC : mes_genomes/REFANNOT__Genre_espece.<ext>."""
+    d = user_genome_dir(ctx)
+    out = []
+    for f in sorted(d.iterdir()) if d.exists() else []:
+        m = re.match(r"^REFANNOT__(.+?)\.(tsv|csv|txt|xlsx|xls|gff|gff3)$", f.name, re.I)
+        if f.is_file() and m:
+            name = re.sub(r"_+", " ", m.group(1)).strip()
+            if name.split():
+                out.append((name, name.split()[0].capitalize(), f))
+    return out
+
+
 def parse_chemo_genera(txt):
     """« Saccharopolyspora (n=20), Lentzea:24, Nocardiopsis » -> (["Saccharopolyspora", "Lentzea", "Nocardiopsis"],
     {"Saccharopolyspora": 20, "Lentzea": 24}). Sans nombre : toutes les souches types disponibles (plafond 40)."""
@@ -6200,9 +6389,19 @@ def parse_chemo_genera(txt):
 def step_chemotax(ctx):
     """Chimiotaxonomie in silico : profils de gènes (EC) des voies KEGG des acides gras, lipides polaires,
     peptidoglycane et quinones ; PCA, PCoA Bray–Curtis, distances aux centroïdes des genres, Ward, marqueurs."""
-    genera_cfg, limits = parse_chemo_genera(ctx.cfg.get("chemotax_genera", ""))
     gt = ctx.analysis_set()
     target = gt.loc[gt.role == "ingroup", "species"].iloc[0].split()[0] if (gt.role == "ingroup").any() else ctx.name
+    raw = str(ctx.cfg.get("chemotax_genera", "") or "").strip()
+    if raw.lower().startswith("auto"):
+        m_ = re.search(r"n\s*=?\s*(\d+)", raw)
+        n_auto = int(m_.group(1)) if m_ else int(ctx.cfg.get("chemotax_auto_n", 20))
+        extra, lim_extra = parse_chemo_genera(re.sub(r"^auto\s*(\(\s*n\s*=?\s*\d+\s*\))?\s*[,;]?", "", raw, flags=re.I))
+        auto = chemo_auto_genera(ctx, target, gt, int(ctx.cfg.get("chemotax_auto_genera", 4)))
+        genera_cfg = list(dict.fromkeys(auto + extra))
+        limits = {g: n_auto for g in auto}
+        limits.update(lim_extra)
+    else:
+        genera_cfg, limits = parse_chemo_genera(raw)
     if not genera_cfg:
         (ctx.d["chemo"] / "A_LIRE.txt").write_text(
             "Chimiotaxonomie in silico non lancée : indiquez les genres voisins à comparer\n"
@@ -6254,6 +6453,23 @@ def step_chemotax(ctx):
         report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"],
                        "Annotation": f"BV-BRC genome {r['bvbrc_id']}", "Status": "included"})
     genus_of = dict(zip(ref["name"], ref["genus"]))
+    # souches de référence absentes de BV-BRC : annotation fournie par l'utilisatrice (REFANNOT__Genre_espece.tsv)
+    for name, gname, f in chemo_ref_annotation_files(ctx):
+        c = chemo_counts_export(f, ecmaps)
+        if not c:
+            report.append({"Strain": name, "Genus": gname, "Assembly": "", "Annotation": f.name,
+                           "Status": "excluded: annotation file not readable / no EC numbers"})
+            continue
+        if gname not in genera:
+            genera.append(gname)
+            log.info(f"[Chimio] {gname} ajouté (annotation fournie pour {name})")
+        if name in counts:
+            log.info(f"[Chimio] {name} : annotation fournie utilisée à la place de celle de BV-BRC")
+        counts[name] = c
+        genus_of[name] = gname
+        report = [r_ for r_ in report if r_["Strain"] != name]
+        report.append({"Strain": name, "Genus": gname, "Assembly": "user-provided", "Annotation": f"user file ({f.name})",
+                       "Status": "included (annotation provided by user)"})
     # vos souches : export d'annotation BV-BRC déposé dans mes_genomes (<nom>_BVBRC.tsv/.csv/.xlsx)
     queries = []
     users = gt[gt.role == "user"]
@@ -7680,8 +7896,8 @@ def main():
         cfg["threads"] = a.threads
     if a.email:
         cfg["email"] = a.email
-    if not cfg.get("lpsn_url"):
-        sys.exit("Indiquez un lien LPSN (argument ou config.yaml)")
+    if not str(cfg.get("lpsn_url") or "").strip() or str(cfg.get("lpsn_url")).strip().lower() == "auto":
+        cfg["lpsn_url"] = resolve_lpsn_auto(cfg)
     ctx = Ctx(cfg)
     migrate_genome_names(ctx)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(asctime)s  %(message)s",
@@ -7721,7 +7937,8 @@ def main():
         sigf.write_text(sig)
     sigchf = ctx.p("infos", ".signature_chemotax")
     sigch = json.dumps([str(ctx.cfg.get("chemotax_genera", "")), str(ctx.cfg.get("chemotax_variance", 0.8)),
-                        sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)), user_signature(ctx)])
+                        sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)),
+                        sorted(f"{f.name}:{f.stat().st_size}" for _, _, f in chemo_ref_annotation_files(ctx)), user_signature(ctx)])
     if sigch != (sigchf.read_text() if sigchf.exists() else sigch) and ctx.is_done("chemotax"):
         log.info("[Chimio] Genres voisins ou annotations modifiés : chimiotaxonomie refaite")
         ctx.done_flag("chemotax").unlink(missing_ok=True)
