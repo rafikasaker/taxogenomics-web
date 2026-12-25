@@ -6430,6 +6430,238 @@ def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, querie
 
 
 
+
+# =====================================================================
+#  EXPLICATIONS DES FIGURES (fenêtre « Comprendre cette figure » + guide de lecture)
+# =====================================================================
+
+def _fr(x, d=1):
+    try:
+        return f"{float(x):.{d}f}".replace(".", ",")
+    except Exception:
+        return str(x)
+
+
+def _explain_heatmap(ctx):
+    f_ani, f_aai, f_set = ctx.p("ogri", "ANI_matrice.tsv"), ctx.p("ogri", "AAI_matrice.tsv"), ctx.p("infos", "jeu_analyse.tsv")
+    if not (f_ani.exists() and f_set.exists()):
+        return None
+    A = pd.read_csv(f_ani, sep="\t", index_col=0)
+    A = (A + A.T) / 2 if A.shape[0] == A.shape[1] else A
+    B = pd.read_csv(f_aai, sep="\t", index_col=0) if f_aai.exists() else None
+    gs_ = pd.read_csv(f_set, sep="\t", dtype=str).fillna("")
+    lab = dict(zip(gs_["id"], gs_["label"]))
+    og = set(gs_.loc[gs_["role"] == "outgroup", "id"])
+    foc = list(gs_.loc[gs_.get("focal", "") == "oui", "id"]) or list(gs_.loc[gs_["role"] == "user", "id"])
+    tool = (ctx.p("infos", "ani_tool.txt").read_text().strip() if ctx.p("infos", "ani_tool.txt").exists() else "fastani")
+    tool_name = {"fastani": "FastANI", "skani": "skani"}.get(tool, tool)
+    th = ctx.cfg.get("thresholds", {}) or {}
+    t_ani, t_aai = float(th.get("ani_species", 95)), float(th.get("aai_species", 95))
+    ids = [i for i in A.index if i in lab]
+    n = len(ids)
+    nan_pairs = int(np.isnan(A.loc[ids, ids].values[np.triu_indices(n, 1)]).sum()) if n > 1 else 0
+    E = {"title": "Heatmap ANI / AAI",
+         "what": ["Chaque case compare deux génomes. Au-dessus de la diagonale : l'ANI (identité moyenne des nucléotides) ; "
+                  "en dessous : l'AAI (identité moyenne des acides aminés). Plus la case est foncée, plus les deux souches sont proches."],
+         "how": [f"{n} génomes de souches types (et vos souches) comparés deux à deux.",
+                 f"ANI calculée avec {tool_name} ; les paires sous le seuil de détection de l'outil (≈ 75–80 %) n'ont pas de valeur"
+                 + (f" ({nan_pairs} paire(s) ici : case grisée ou valeur la plus basse)." if nan_pairs else "."),
+                 "AAI estimée avec FastAAI, puis recalculée exactement (meilleurs hits réciproques, DIAMOND) pour les paires "
+                 "au-dessus de 90 % ou quand l'estimation contredisait l'ANI.",
+                 "Ordre des souches : classification hiérarchique (UPGMA) sur les valeurs d'ANI, d'où le dendrogramme sur le côté : "
+                 "les souches voisines dans la figure sont les plus semblables."],
+         "read": [f"Seuil de l'espèce : ANI ≥ {_fr(t_ani, 0)}–96 % = même espèce (Riesco et Trujillo 2024). En dessous : espèces différentes.",
+                  f"L'AAI confirme l'ANI pour les espèces (≥ {_fr(t_aai, 0)} %) ; pour le genre, elle n'a pas de seuil fixe : "
+                  "elle se lit avec le POCPu et les arbres (rapport de cohérence).",
+                  "Les blocs foncés le long de la diagonale correspondent aux groupes d'espèces proches."],
+         "result": [], "check": []}
+    for f in foc:
+        if f not in A.index:
+            continue
+        row = A.loc[f].drop([f] + [o for o in og if o in A.columns], errors="ignore").dropna().sort_values(ascending=False)
+        if row.empty:
+            continue
+        best, v = row.index[0], float(row.iloc[0])
+        aai, best_aai = None, best
+        if B is not None and f in B.index:
+            rb_ = pd.to_numeric(B.loc[f].drop([f] + [o for o in og if o in B.columns], errors="ignore"), errors="coerce").dropna()
+            if len(rb_):
+                best_aai, aai = rb_.idxmax(), float(rb_.max())
+        top = "; ".join(f"{lab.get(i, i)} : {_fr(x, 2)} %" for i, x in row.head(3).items())
+        E["result"].append(f"{lab.get(f, f)} — espèces les plus proches par ANI : {top}.")
+        if v >= 96:
+            E["result"].append(f"L'ANI avec {lab.get(best, best)} ({_fr(v, 2)} %) dépasse 96 % : votre souche appartient très "
+                               "probablement à cette espèce (pas d'espèce nouvelle sur ce critère).")
+        elif v >= t_ani:
+            E["result"].append(f"L'ANI avec {lab.get(best, best)} ({_fr(v, 2)} %) est dans la zone 95–96 % : cas limite. "
+                               "La décision s'appuie alors sur le dDDH (TYGS, seuil 70 %) et les arbres.")
+        else:
+            E["result"].append(f"Aucune souche type n'atteint {_fr(t_ani, 0)} % d'ANI avec votre souche (maximum {_fr(v, 2)} %, avec "
+                               f"{lab.get(best, best)}) : elle représente une espèce distincte de toutes celles analysées, sous "
+                               "réserve du dDDH (TYGS).")
+        if v < 80:
+            E["result"].append("En dessous d'environ 80 %, l'ANI devient peu précise (l'outil n'aligne plus qu'une petite partie "
+                               "des génomes) : pour une souche aussi éloignée, c'est l'AAI qui renseigne.")
+        if aai is not None:
+            if aai < 65:
+                E["result"].append(f"AAI la plus élevée : {_fr(aai, 2)} % (avec {lab.get(best_aai, best_aai)}). Une AAI inférieure à environ 65 % "
+                                   "avec toutes les souches types suggère que votre souche n'appartient à aucun des genres analysés "
+                                   "(genre nouveau possible ou genre voisin non inclus) : à confirmer par le POCPu et l'arbre du core génome.")
+            else:
+                E["result"].append(f"AAI la plus élevée : {_fr(aai, 2)} % (avec {lab.get(best_aai, best_aai)}).")
+    syn = []
+    for i_, a_ in enumerate(ids):
+        for b_ in ids[i_ + 1:]:
+            x = A.loc[a_, b_]
+            if a_ not in foc and b_ not in foc and a_ not in og and b_ not in og and pd.notna(x) and float(x) >= t_ani:
+                syn.append(f"{lab.get(a_, a_)} / {lab.get(b_, b_)} ({_fr(x, 2)} %)")
+    if syn:
+        E["result"].append("Paires de souches types au-dessus du seuil d'espèce (synonymes possibles, voir rapport de cohérence) : "
+                           + "; ".join(syn[:6]) + ("…" if len(syn) > 6 else "") + ".")
+    E["check"] = ["L'ANI seule ne suffit pas : le dDDH (TYGS) et les arbres doivent aller dans le même sens (rapport de cohérence).",
+                  "Une espèce du genre absente de la figure n'a pas de génome de souche type sur NCBI : vérifier sa 16S (Table S1)."]
+    if nan_pairs:
+        E["check"].append("Les paires sans valeur ANI sont très éloignées (< ≈ 75–80 %) : ce n'est pas une erreur.")
+    return E
+
+
+def _explain_chemo(ctx):
+    f = ctx.d["chemo"] / "chemotaxonomy_results.json"
+    if not f.exists():
+        return None, None
+    r = json.loads(f.read_text())
+    gen = r.get("genera", {})
+    gtxt = ", ".join(f"{g} (n = {n})" for g, n in gen.items())
+    E = {"title": "Chimiotaxonomie in silico — PCA, PCoA, distances, Ward",
+         "what": ["La figure compare le « profil chimiotaxonomique prédit » de votre souche à celui des souches types de plusieurs "
+                  "genres : quels gènes des voies des ménaquinones, des lipides polaires, des acides gras et du peptidoglycane sont "
+                  "présents dans chaque génome. Elle répond à la question : de quel genre votre souche est-elle la plus proche par ces caractères ?"],
+         "how": [f"{r.get('n_genes', '?')} enzymes (numéros EC) des voies KEGG concernées, cherchées dans l'annotation de chaque génome "
+                 f"(BV-BRC/RAST) ; {r.get('n_ref', '?')} souches types de référence : {gtxt}.",
+                 "Chaque souche devient une ligne de présence/absence des enzymes.",
+                 f"(A) PCA : résumé de ces profils sur deux axes (PC1 {_fr(100 * r.get('pc1', 0))} %, PC2 {_fr(100 * r.get('pc2', 0))} % de la variation).",
+                 f"(B) PCoA : même idée avec une distance de Bray–Curtis (PCoA1 {_fr(100 * r.get('pco1', 0))} %, PCoA2 {_fr(100 * r.get('pco2', 0))} %).",
+                 f"(C) Distance de votre souche au centre de chaque genre, calculée sur les K = {r.get('K')} premiers axes, qui "
+                 f"gardent {_fr(100 * r.get('cumK', 0), 0)} % de l'information (pas seulement les 2 axes dessinés).",
+                 "(D) La même distance quand on fait varier K : vérifie que la conclusion ne dépend pas de ce choix.",
+                 "(E) Classification de Ward : arbre de ressemblance des profils, couleurs par genre."],
+         "read": ["(A)(B) Chaque point est une souche type, l'ellipse entoure 95 % d'un genre ; l'étoile est votre souche, la croix "
+                  "le centre du genre visé, D la distance qui les sépare.",
+                  "(C) La barre la plus courte (contour doré) = genre le plus proche. Le carré gris et son trait = distance habituelle "
+                  "d'une souche de ce genre à son propre centre (moyenne ± écart-type) : si votre barre est dans cette plage, votre "
+                  "souche se comporte comme un membre normal du genre.",
+                  "(D) Si la courbe du genre le plus proche reste la plus basse sur toute la largeur, la conclusion est stable.",
+                  "(E) Votre souche (en gras) doit se placer parmi les souches du genre le plus proche."],
+         "result": [], "check": []}
+    for q, R in r.get("queries", {}).items():
+        nn, d = R["nearest"], R["dist"]
+        g1 = nn[0]
+        line = f"{q} : genre le plus proche = {g1} (D = {_fr(d[g1], 2)})"
+        if len(nn) > 1:
+            g2 = nn[1]
+            line += f", puis {g2} (D = {_fr(d[g2], 2)}), soit {_fr(d[g2] / d[g1] if d[g1] else 0, 1)} fois plus loin."
+        E["result"].append(line)
+        m_, s_ = R["within"][g1]
+        if d[g1] <= m_ + s_:
+            E["result"].append(f"La distance au centre de {g1} ({_fr(d[g1], 2)}) est dans la dispersion habituelle des souches du "
+                               f"genre ({_fr(m_, 2)} ± {_fr(s_, 2)}) : profil typique de {g1}.")
+        else:
+            E["result"].append(f"La distance au centre de {g1} ({_fr(d[g1], 2)}) dépasse la dispersion habituelle du genre "
+                               f"({_fr(m_, 2)} ± {_fr(s_, 2)}) : profil un peu atypique, à discuter avec les autres preuves.")
+        E["result"].append("Le genre le plus proche reste le même quel que soit K (panneau D) : conclusion stable." if R.get("always_nearest")
+                           else "Le genre le plus proche change selon K (panneau D) : conclusion fragile, à ne pas surinterpréter.")
+        pco = R.get("pco_d", {})
+        if pco:
+            gp = min(pco, key=pco.get)
+            E["result"].append(f"La PCoA (Bray–Curtis) {'confirme' if gp == g1 else 'ne confirme pas'} : le plus proche y est {gp}.")
+    small = [g for g, n in gen.items() if n < 3]
+    E["check"] = ["Ce sont des caractères prédits à partir des gènes : ils orientent, mais ne remplacent pas les analyses de "
+                  "laboratoire (quinones, lipides polaires, acides gras).",
+                  "Le résultat dépend de la qualité de l'annotation : un génome très fragmenté peut « perdre » des gènes."]
+    if small:
+        E["check"].append(f"Genre(s) avec moins de 3 souches ({', '.join(small)}) : pas d'ellipse et dispersion peu fiable.")
+    # Fig. S (marqueurs)
+    S = None
+    t_ = ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx"
+    if t_.exists():
+        T = pd.read_excel(t_, dtype=str).fillna("")
+        qs = list(r.get("queries", {}))
+        S = {"title": "Chimiotaxonomie — marqueurs diagnostiques",
+             "what": ["Pour 16 enzymes clés des ménaquinones (MK), des lipides polaires et des acides gras : présence ou absence chez "
+                      "votre souche (colonne de gauche) et pourcentage des souches types de chaque genre qui possèdent le gène."],
+             "how": ["Recherche du numéro EC de chaque enzyme dans l'annotation des génomes (mêmes génomes que la figure principale).",
+                     "Pourcentage = nombre de souches types du genre ayant le gène / nombre de souches types du genre (n indiqué en haut)."],
+             "read": ["Rond plein = gène présent chez votre souche ; rond vide = absent.",
+                      "Pour les genres, taille et couleur du rond suivent le pourcentage (le chiffre est écrit à côté).",
+                      "Un gène présent chez votre souche et chez la plupart des souches d'un genre (≥ 80 %) est un caractère partagé ; "
+                      "un gène absent chez elle mais présent chez presque toutes (ou l'inverse) est un caractère distinctif."],
+             "result": [], "check": ["Absence d'un gène ≠ preuve d'absence du composé : l'enzyme peut être mal annotée ou remplacée "
+                                     "par une voie alternative (ex. voie de la futalosine pour les ménaquinones)."]}
+        if qs and qs[0] in T.columns:
+            q = qs[0]
+            g1 = r["queries"][q]["nearest"][0] if q in r.get("queries", {}) else None
+            if g1 and g1 in T.columns:
+                diff = []
+                for _, row in T.iterrows():
+                    try:
+                        a_, b_ = map(int, str(row[g1]).split("/"))
+                    except Exception:
+                        continue
+                    pct = 100 * a_ / b_ if b_ else 0
+                    pres = str(row[q]).strip() == "+"
+                    if pres and pct <= 20:
+                        diff.append(f"{row['Gene']} présent chez votre souche, rare chez {g1} ({pct:.0f} %)")
+                    elif not pres and pct >= 80:
+                        diff.append(f"{row['Gene']} absent chez votre souche, présent chez {pct:.0f} % des {g1}")
+                S["result"].append(f"Comparée à {g1} (genre le plus proche), votre souche "
+                                   + ("présente ces différences : " + "; ".join(diff) + "." if diff else
+                                      "a le même profil que la majorité des souches du genre pour ces 16 enzymes."))
+            mk = T[T["Pathway"].str.startswith("Menaquinone")]
+            if len(mk):
+                np_ = int((mk[q].str.strip() == "+").sum())
+                S["result"].append(f"Voie classique des ménaquinones : {np_}/{len(mk)} enzymes présentes chez votre souche.")
+    return E, S
+
+
+def build_explanations(ctx):
+    """06_Figures/Explanations.json (lu par le site) et 06_Figures/Guide_de_lecture.docx."""
+    out = {}
+    try:
+        h = _explain_heatmap(ctx)
+        if h:
+            out["Fig2_Heatmap_ANI_AAI"] = h
+    except Exception as e:
+        log.warning(f"[Explications] heatmap : {e}")
+    try:
+        c, s_ = _explain_chemo(ctx)
+        if c:
+            out["Fig_chemotaxonomy"] = c
+        if s_:
+            out["FigS_chemotax_dotplot"] = s_
+    except Exception as e:
+        log.warning(f"[Explications] chimiotaxonomie : {e}")
+    if not out:
+        return
+    ctx.p("fig", "Explanations.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    try:
+        from docx import Document
+        doc = Document()
+        doc.add_heading("Guide de lecture des résultats", 0)
+        doc.add_paragraph(f"Analyse : {ctx.name}. Les explications reprennent les chiffres de cette analyse.")
+        heads = [("what", "Ce que montre la figure"), ("how", "Comment elle a été obtenue"), ("read", "Comment la lire"),
+                 ("result", "Ce qu'elle dit pour cette analyse"), ("check", "Points de vigilance")]
+        for k, E in out.items():
+            doc.add_heading(E["title"], 1)
+            for key, h_ in heads:
+                if E.get(key):
+                    doc.add_heading(h_, 2)
+                    for line in E[key]:
+                        doc.add_paragraph(line, style="List Bullet" if len(E[key]) > 1 else None)
+        doc.save(ctx.p("fig", "Guide_de_lecture.docx"))
+    except Exception as e:
+        log.warning(f"[Explications] guide Word : {e}")
+    log.info(f"[Explications] {len(out)} figure(s) expliquée(s) -> 06_Figures/Explanations.json, Guide_de_lecture.docx")
+
 CHEMO_GROUP_LABELS = {"Menaquinone, classical pathway": "MK, classical", "Menaquinone, futalosine pathway": "MK, futalosine"}
 
 
@@ -7455,6 +7687,10 @@ def main():
         write_manifest(ctx)
     except Exception as e:
         log.warning(f"Fiche de version non écrite : {e}")
+    try:
+        build_explanations(ctx)
+    except Exception as e:
+        log.warning(f"[Explications] {e}")
     log.info(f"=== Terminé. Résultats dans : {ctx.base}")
 
 
