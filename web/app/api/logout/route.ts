@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import { COOKIE } from "@/lib/auth";
+import { sessionClient } from "@/lib/auth";
 
 export async function POST() {
-  const res = NextResponse.json({ ok: true });
-  res.cookies.delete(COOKIE);
-  return res;
+  const s = await sessionClient();
+  await s.auth.signOut();
+  return NextResponse.json({ ok: true });
 }
