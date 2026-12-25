@@ -169,7 +169,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
       if (file) up = await uploadFile(file, "tygs");
       await action(`/api/analyses/${a.id}/tygs`, "POST", { url: tygsUrl || undefined, file: up?.path });
       setA({ ...a, status: "tygs_queued" });
-      setMsg("Résultats TYGS envoyés : les tableaux et le manuscrit vont être complétés (10 à 30 min).");
+      setMsg("Lien TYGS enregistré. Si TYGS a déjà fini, les tableaux et le manuscrit sont complétés dans 10 à 30 min ; sinon l'avancement est vérifié toutes les heures et tout se complète seul.");
     } catch (e) {
       setMsg((e as Error).message);
     }
@@ -231,6 +231,9 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
         {a.status === "queued" && <p className="mt-4 text-sm text-amber-800">⏳ En file d&apos;attente : le moteur de calcul vérifie toutes les 10 minutes et démarrera bientôt. Vous pouvez fermer cette page.</p>}
         {a.status === "running" && <p className="mt-4 text-sm text-sky-800">Calcul en cours… cette page se met à jour toute seule. Vous pouvez la fermer et revenir plus tard.</p>}
         {a.status === "tygs_queued" && <p className="mt-4 text-sm text-amber-800">⏳ Intégration des résultats TYGS en attente de démarrage.</p>}
+        {a.status === "waiting_tygs" && a.tygs_url && (
+          <p className="mt-4 rounded-lg bg-violet-50 px-3 py-2 text-sm text-violet-900">⏳ Lien TYGS enregistré : TYGS calcule encore. L&apos;avancement est vérifié automatiquement toutes les heures ; le dDDH, l&apos;arbre GBDP et le manuscrit se compléteront seuls.</p>
+        )}
         {a.status === "error" && <p className="mt-4 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800">{a.error ?? "Erreur."} Cliquez sur « Relancer » ; si l&apos;erreur se répète, envoyez le journal (onglet Journal).</p>}
       </div>
 
@@ -255,7 +258,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
                 </div>
               </li>
             )}
-            <li><b>{tygsUploads.length ? 3 : 2}.</b> Quand TYGS envoie l&apos;e-mail « results », collez ici le lien de la page de résultats :
+            <li><b>{tygsUploads.length ? 3 : 2}.</b> Collez ici le lien de votre tâche TYGS <b>dès la soumission</b> (inutile d&apos;attendre l&apos;e-mail « results ») : l&apos;outil vérifie toutes les heures si TYGS a fini et récupère seul le dDDH et l&apos;arbre GBDP (API TYGS).
               <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                 <input className="input font-mono" placeholder="https://tygs.dsmz.de/user_requests/…" value={tygsUrl} onChange={(e) => setTygsUrl(e.target.value)} />
                 <button className="btn-primary whitespace-nowrap" disabled={tygsBusy || !tygsUrl} onClick={() => sendTygs()}>Intégrer</button>
