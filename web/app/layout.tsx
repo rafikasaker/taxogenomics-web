@@ -29,6 +29,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             {user && (
               <nav className="flex items-center gap-2">
                 <Link href="/" className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100">Mes analyses</Link>
+                <Link href="/models" className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100">Articles modèles</Link>
                 {user.isAdmin && <Link href="/admin" className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100">Utilisateurs</Link>}
                 <Link href="/new" className="btn-primary">+ Nouvelle analyse</Link>
                 <span className="ml-2 hidden text-xs text-slate-500 md:inline">{user.email}</span>
