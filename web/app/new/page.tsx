@@ -36,7 +36,9 @@ export default function NewAnalysis() {
   const [coreApp, setCoreApp] = useState("fasttree");
   const [coreHmm, setCoreHmm] = useState("bac120");
   const [coreTrim, setCoreTrim] = useState("strict");
-  const [chemoGenera, setChemoGenera] = useState("");
+  const [chemoRows, setChemoRows] = useState<{ genus: string; n: string }[]>([{ genus: "", n: "" }]);
+  const chemoGenera = chemoRows.filter((r) => r.genus.trim())
+    .map((r) => `${r.genus.trim()}${/^\d+$/.test(r.n.trim()) && Number(r.n) > 0 ? ` (n=${Number(r.n)})` : ""}`).join(", ");
   const [aniTool, setAniTool] = useState("fastani");
   const [pocpN, setPocpN] = useState(5);
   const [studyType, setStudyType] = useState("auto");
@@ -500,8 +502,25 @@ export default function NewAnalysis() {
             </div>
           </div>
           <div className="sm:col-span-2">
-            <label className="label">Chimiotaxonomie : genres voisins à comparer (facultatif)</label>
-            <input className="input" placeholder="ex. Saccharopolyspora, Lentzea, Saccharothrix, Nocardiopsis" value={chemoGenera} onChange={(e) => setChemoGenera(e.target.value)} />
+            <label className="label">Chimiotaxonomie : genres à comparer (facultatif)</label>
+            <div className="space-y-2">
+              {chemoRows.map((r, i) => (
+                <div key={i} className="flex flex-wrap items-center gap-2">
+                  <input className="input min-w-48 flex-1" placeholder={["ex. Saccharopolyspora", "ex. Lentzea", "ex. Saccharothrix", "ex. Nocardiopsis"][i % 4]}
+                    value={r.genus} onChange={(e) => setChemoRows((l) => l.map((x, j) => (j === i ? { ...x, genus: e.target.value } : x)))} />
+                  <label className="flex items-center gap-1.5 text-sm text-slate-600">
+                    n =
+                    <input type="number" min={2} max={200} className="input w-24" placeholder="toutes" value={r.n}
+                      onChange={(e) => setChemoRows((l) => l.map((x, j) => (j === i ? { ...x, n: e.target.value } : x)))} />
+                  </label>
+                  {chemoRows.length > 1 && (
+                    <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setChemoRows((l) => l.filter((_, j) => j !== i))}>✕</button>
+                  )}
+                </div>
+              ))}
+              <button type="button" className="text-sm font-medium text-teal-700 hover:underline" onClick={() => setChemoRows((l) => [...l, { genus: "", n: "" }])}>+ Ajouter un genre</button>
+            </div>
+            <p className="hint mt-1">n = nombre maximal d&apos;espèces (souches types) du genre à inclure ; vide = toutes celles qui ont un génome annoté (40 au plus). Si le genre en a plus, on garde les génomes de meilleure qualité (CheckM). Vous pouvez aussi indiquer ici le genre de votre souche pour limiter son nombre d&apos;espèces.</p>
             <p className="hint mt-1">Le genre étudié est ajouté automatiquement. Pour vos souches, joignez leur annotation BV-BRC (bouton « + Annotation BV-BRC »). Laisser vide pour ne pas faire cette analyse.</p>
           </div>
         </div>
