@@ -19,6 +19,6 @@ secrets GitHub et les variables d'environnement Vercel.
 ## Variables à configurer
 
 - **GitHub** (Settings → Secrets and variables → Actions) : `SUPABASE_URL`, `SUPABASE_KEY` (clé secrète)
-- **Vercel** (Settings → Environment Variables) : `SUPABASE_URL`, `SUPABASE_KEY`, `APP_PASSWORD`
+- **Vercel** (Settings → Environment Variables) : `SUPABASE_URL`, `SUPABASE_KEY`, `ADMIN_EMAILS` (adresse(s) e-mail de l’administratrice ; facultatif : `SUPABASE_PUBLISHABLE_KEY`, `SITE_URL`)
 
 Voir le guide d'installation pas à pas (PDF) pour le détail.
