@@ -94,7 +94,11 @@ def write_config(job, workdir):
         "focal_species": o.get("focal_species") or [],
         "n_closest": int(o.get("n_closest") or 20),
         "include_lpsn_synonyms": bool(o.get("include_lpsn_synonyms", False)),
-        "outgroup": "auto",
+        "outgroup": o.get("outgroup") or "auto",
+        "assembly_source": o.get("assembly_source") or "genbank",
+        "study_type": o.get("study_type") or "auto",
+        "journal": o.get("journal") or "IJSEM",
+        "extra_lpsn_urls": [u for u in (o.get("extra_lpsn_urls") or []) if isinstance(u, str)],
         "thresholds": {"ani_species": 95.0, "aai_species": 95.0, "dddh_species": 70.0,
                        "dddh_subspecies": 79.0, "rrna16s_species": 98.65},
         "bootstrap": 1000, "show_support_min": 70,
@@ -107,6 +111,8 @@ def write_config(job, workdir):
         "core_trim": o.get("core_trim") or "strict",
         "heatmap_decimals": int(o.get("heatmap_decimals") or 0),
         "chemotax_genera": o.get("chemotax_genera") or "",
+        "ani_tool": o.get("ani_tool") or "fastani",
+        "pocp_n": int(o.get("pocp_n") or 5),
         "chemotax_max_per_genus": int(o.get("chemotax_max_per_genus") or 40),
         "user_genomes_dir": str(workdir / "mes_genomes"),
         "user_genomes_closest_only": bool(o.get("user_genomes_closest_only", False)),
@@ -143,6 +149,18 @@ def fetch_tygs(job, base):
                     (dest / Path(href).name).write_bytes(rr.content)
             except Exception:
                 pass
+
+
+def clean_json(x):
+    """NaN/Infinity -> None (JSON strict pour Supabase et le navigateur)."""
+    import math
+    if isinstance(x, dict):
+        return {k: clean_json(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean_json(v) for v in x]
+    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
+        return None
+    return x
 
 
 def summarise(base):
@@ -203,19 +221,32 @@ def summarise(base):
     if instr.exists():
         out["tygs_links"] = re.findall(r"https://tygs\.dsmz\.de/user_requests/new\?homotypic_id=[\d,]+", instr.read_text())
     out["tygs_ok"] = (base / "04_TYGS" / "dDDH_TYGS_extrait.tsv").exists()
-    return out
+    qd = base / "10_Quality_and_Consistency"
+    try:
+        out["coherence"] = json.loads((qd / "coherence.json").read_text()) if (qd / "coherence.json").exists() else []
+    except Exception:
+        out["coherence"] = []
+    try:
+        q = json.loads((qd / "qc_genomes.json").read_text()) if (qd / "qc_genomes.json").exists() else []
+        out["qc"] = [{k: r.get(k) for k in ("id", "label", "role", "size_bp", "gc", "contigs", "n50", "completeness",
+                                            "contamination", "qc_method", "status", "issues", "warnings")} for r in q]
+    except Exception:
+        out["qc"] = []
+    return clean_json(out)
 
 
 def upload_results(aid, base):
     files = []
     prefix = f"results/{aid}"
     wanted = []
-    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM", "09_Chemotaxonomy"):
+    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM", "09_Chemotaxonomy", "10_Quality_and_Consistency"):
         wanted += [p for p in (base / sub).glob("*") if p.is_file() and not p.name.endswith(".log")]
+    wanted += [p for p in (base / "08_Article_IJSEM" / "Figures_and_files_for_submission").glob("*") if p.is_file()]
     wanted += [p for p in (base / "05_ANI_AAI").glob("*") if p.suffix in (".tsv", ".xlsx", ".png")]
     wanted += [p for p in (base / "03_Articles").glob("*") if p.is_file()]
     wanted += [p for p in (base / "02_Sequences_16S_rRNA").glob("*") if p.is_file()]
-    wanted += [base / "04_TYGS" / "INSTRUCTIONS_TYGS.txt", base / "00_Infos" / "journal.log"]
+    wanted += [base / "04_TYGS" / "INSTRUCTIONS_TYGS.txt", base / "00_Infos" / "journal.log",
+               base / "00_Infos" / "Run_manifest.json"]
     for p in wanted:
         if p.exists() and p.stat().st_size < 45_000_000:
             rel = p.relative_to(base).as_posix()
@@ -241,7 +272,8 @@ def upload_results(aid, base):
         for p in base.rglob("*"):
             rel = p.relative_to(base).as_posix()
             if not p.is_file() or rel.startswith(("01_Genomes/", "03_Articles/PDF/", "04_TYGS/a_soumettre/",
-                                                     "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte")):
+                                                     "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte",
+                                                     "10_Quality_and_Consistency/proteins", "10_Quality_and_Consistency/pocp/")):
                 continue
             z.write(p, rel)
     storage_upload(f"{prefix}/state.zip", buf.getvalue(), "application/zip")
@@ -250,7 +282,9 @@ def upload_results(aid, base):
     with zipfile.ZipFile(buf2, "w", zipfile.ZIP_DEFLATED) as z:
         for p in base.rglob("*"):
             rel = p.relative_to(base).as_posix()
-            if p.is_file() and not rel.startswith(("01_Genomes/", "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte")):
+            if p.is_file() and not rel.startswith(("01_Genomes/", "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte",
+                                                   "10_Quality_and_Consistency/proteins", "10_Quality_and_Consistency/pocp/",
+                                                   "10_Quality_and_Consistency/markers")):
                 z.write(p, f"{base.name}/{rel}")
     if len(buf2.getvalue()) < 45_000_000:
         if storage_upload(f"{prefix}/{base.name}_resultats.zip", buf2.getvalue(), "application/zip"):
@@ -279,7 +313,7 @@ def run_job(job):
         base.mkdir(parents=True, exist_ok=True)
         zipfile.ZipFile(io.BytesIO(state)).extractall(base)
         fetch_tygs(job, base)
-        steps = "tygs,figures,tables,article"
+        steps = "tygs,coherence,figures,tables,article"
     cmd = [sys.executable, str(PIPE), "--config", str(cfgf), "--steps", steps]
     log_lines, done = [], list(job.get("steps_done") or []) if mode == "tygs" else []
     state = {"step": None, "dirty": True}
