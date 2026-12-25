@@ -43,10 +43,21 @@ export default function NewAnalysis() {
   const [asmSource, setAsmSource] = useState("genbank");
   const [extraUrls, setExtraUrls] = useState("");
   const [models, setModels] = useState<{ id: string; title: string; kind: string }[]>([]);
-  const [modelId, setModelId] = useState("");
+  const [modelIds, setModelIds] = useState<string[]>([]);
+  const [jName, setJName] = useState("");
+  const [jCite, setJCite] = useState("numbered");
+  const [jAbs, setJAbs] = useState(250);
+  const [jKw, setJKw] = useState(6);
+  const [jUrl, setJUrl] = useState("");
   useEffect(() => {
-    fetch("/api/models", { cache: "no-store" }).then((r) => r.json()).then((j) => setModels(j.models ?? [])).catch(() => {});
+    fetch("/api/models", { cache: "no-store" }).then((r) => r.json()).then((j) => {
+      const ms = j.models ?? [];
+      setModels(ms);
+      setModelIds(ms.map((m: { id: string }) => m.id));
+    }).catch(() => {});
   }, []);
+  const shownModels = models.filter((m) => m.kind === "any" || studyType === "auto" || m.kind === studyType);
+  const usedModels = shownModels.filter((m) => modelIds.includes(m.id)).map((m) => m.id);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const parsed = useMemo(() => parseLpsn(url), [url]);
@@ -61,6 +72,10 @@ export default function NewAnalysis() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!parsed) return;
+    if (journal === "OTHER" && !jName.trim()) {
+      setErr("Indiquez le nom de la revue (choix « Autre revue »).");
+      return;
+    }
     setBusy(true);
     setErr("");
     try {
@@ -120,7 +135,9 @@ export default function NewAnalysis() {
             chemotax_genera: chemoGenera || undefined,
             ani_tool: aniTool, pocp_n: pocpN,
             study_type: studyType, journal, outgroup: outgroupUrl.trim() || "auto", assembly_source: asmSource,
-            structure_model_id: modelId || undefined,
+            model_ids: usedModels,
+            structure_model_id: usedModels[0] || undefined,
+            journal_custom: journal === "OTHER" ? { name: jName.trim(), cite: jCite, abstract_max: jAbs, keywords_max: jKw, url: jUrl.trim() } : undefined,
             extra_lpsn_urls: extraUrls.split(/\s+/).map((s) => s.trim()).filter((s) => /lpsn\.dsmz\.de\/(genus|family|species|order|class)\//.test(s)),
           },
         }),
@@ -201,20 +218,60 @@ export default function NewAnalysis() {
               <option value="ARCHMICROBIOL">Archives of Microbiology (auteur–année)</option>
               <option value="ANTONIE">Antonie van Leeuwenhoek (auteur–année)</option>
               <option value="BIOLOGIA">Biologia (auteur–année)</option>
+              <option value="OTHER">Autre revue…</option>
             </select>
+            {journal === "OTHER" && (
+              <div className="mt-3 grid gap-3 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="label">Nom de la revue</label>
+                  <input className="input" value={jName} onChange={(e) => setJName(e.target.value)} placeholder="ex. Systematic and Applied Microbiology" />
+                </div>
+                <div>
+                  <label className="label">Style des citations</label>
+                  <select className="input" value={jCite} onChange={(e) => setJCite(e.target.value)}>
+                    <option value="numbered">Numérotées [1], par ordre de citation</option>
+                    <option value="authoryear">Auteur–année (Nom et al. 2020), liste alphabétique</option>
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="label">Résumé (mots max)</label>
+                    <input type="number" min={50} max={1000} className="input" value={jAbs} onChange={(e) => setJAbs(Number(e.target.value) || 250)} />
+                  </div>
+                  <div>
+                    <label className="label">Mots-clés max</label>
+                    <input type="number" min={1} max={20} className="input" value={jKw} onChange={(e) => setJKw(Number(e.target.value) || 6)} />
+                  </div>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="label">Lien des instructions aux auteurs <span className="font-normal text-slate-400">(facultatif)</span></label>
+                  <input className="input" value={jUrl} onChange={(e) => setJUrl(e.target.value)} placeholder="https://…" />
+                  <p className="hint mt-1">Le lien est recopié dans le README et la liste de vérification du manuscrit ; les règles particulières de la revue restent à vérifier à la main.</p>
+                </div>
+              </div>
+            )}
             <p className="hint mt-1">Style des citations et de la bibliographie, limites du résumé, rappels des instructions aux auteurs.</p>
           </div>
           <div>
-            <label className="label">Modèle de rédaction</label>
-            <select className="input" value={modelId} onChange={(e) => setModelId(e.target.value)}>
-              <option value="">Structure IJSEM par défaut</option>
-              {models
-                .filter((m) => m.kind === "any" || studyType === "auto" || m.kind === studyType)
-                .map((m) => <option key={m.id} value={m.id}>{m.title}</option>)}
-            </select>
+            <label className="label">Articles modèles pour la rédaction</label>
+            {shownModels.length === 0 ? (
+              <p className="hint">Aucun article modèle : la structure IJSEM par défaut est utilisée. Ajoutez-en dans l&apos;onglet{" "}
+                <a href="/models" className="text-teal-700 underline">Articles modèles</a>.</p>
+            ) : (
+              <div className="space-y-1.5 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+                {shownModels.map((m) => (
+                  <label key={m.id} className="flex items-center gap-2 text-sm text-slate-700">
+                    <input type="checkbox" checked={modelIds.includes(m.id)}
+                      onChange={(e) => setModelIds((ids) => e.target.checked ? [...ids, m.id] : ids.filter((x) => x !== m.id))} />
+                    {m.title}
+                  </label>
+                ))}
+              </div>
+            )}
             <p className="hint mt-1">
-              Titres et présentation des sections repris de cet article. Gérez vos modèles dans l&apos;onglet{" "}
-              <a href="/models" className="text-teal-700 underline">Articles modèles</a>.
+              {usedModels.length} article(s) coché(s). Les titres et la présentation des sections suivent la forme la plus fréquente
+              dans les articles cochés, et le manuscrit est comparé à chacun d&apos;eux pour éviter les phrases reprises.
+              Gérez vos modèles dans l&apos;onglet <a href="/models" className="text-teal-700 underline">Articles modèles</a>.
             </p>
           </div>
           <div>
