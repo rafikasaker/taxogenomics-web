@@ -5,7 +5,7 @@ import { parseLpsn } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
 
 type Up = { path: string; name: string; size: number };
-type G = { file: File; progress: number; done?: Up; error?: string; role: "strain" | "outgroup"; sanger?: File; sangerDone?: Up; bvbrc?: File; bvbrcDone?: Up };
+type G = { file: File; progress: number; done?: Up; error?: string; role: "strain" | "outgroup"; sanger?: File; sangerDone?: Up; bvbrc?: File; bvbrcDone?: Up; acc16?: string; accG?: string };
 
 const stem = (n: string) => n.replace(/\.(fasta|fa|fna|fas)(\.gz)?$/i, "").replace(/^(outgroup|og)[_\-\s]+/i, "").replace(/[^A-Za-z0-9._-]+/g, "_");
 
@@ -19,6 +19,8 @@ export default function NewAnalysis() {
   const router = useRouter();
   const [url, setUrl] = useState("");
   const [genomes, setGenomes] = useState<G[]>([]);
+  const [accStrains, setAccStrains] = useState<{ name: string; accG: string; acc16: string }[]>([]);
+  const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "" });
   const [nClosest, setNClosest] = useState(20);
   const [closestOnly, setClosestOnly] = useState(false);
   const [synonyms, setSynonyms] = useState(false);
@@ -122,6 +124,9 @@ export default function NewAnalysis() {
           options: {
             n_closest: nClosest,
             user_genomes_closest_only: closestOnly,
+            user_accessions: Object.fromEntries(genomes.filter((g) => g.role === "strain" && (g.acc16?.trim() || g.accG?.trim()))
+              .map((g) => [`${stem(g.file.name)}.fasta`, { acc_16S: g.acc16?.trim() || "", assembly: g.accG?.trim() || "" }])),
+            user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim() })),
             include_lpsn_synonyms: synonyms,
             download_pdf: pdf,
             email: email || undefined,
@@ -341,6 +346,16 @@ export default function NewAnalysis() {
                       onChange={(e) => { const f = e.target.files?.[0]; if (f) setGenomes((all) => all.map((x, j) => (j === i ? { ...x, bvbrc: f, bvbrcDone: undefined } : x))); }} />
                   </label>
                 )}
+                {g.role === "strain" && (
+                  <span className="flex gap-1.5">
+                    <input className="input w-36 py-1 text-xs" placeholder="N° 16S (ex. OR123456)" value={g.acc16 ?? ""} disabled={busy}
+                      title="Numéro d'accession GenBank de la séquence 16S de cette souche"
+                      onChange={(e) => setGenomes((all) => all.map((x, j) => (j === i ? { ...x, acc16: e.target.value } : x)))} />
+                    <input className="input w-40 py-1 text-xs" placeholder="N° génome (GCA_…)" value={g.accG ?? ""} disabled={busy}
+                      title="Numéro d'accession GenBank de l'assemblage du génome de cette souche"
+                      onChange={(e) => setGenomes((all) => all.map((x, j) => (j === i ? { ...x, accG: e.target.value } : x)))} />
+                  </span>
+                )}
                 <span className="text-xs text-slate-400">{(g.file.size / 1e6).toFixed(1)} Mo</span>
                 {g.progress > 0 && (
                   <span className="w-24 overflow-hidden rounded-full bg-slate-100">
@@ -354,7 +369,35 @@ export default function NewAnalysis() {
             ))}
           </ul>
         )}
-        {genomes.length > 0 && (
+        <div className="mt-5 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
+          <div className="text-sm font-medium text-slate-700">Souche déjà déposée sur NCBI <span className="font-normal text-slate-400">(sans fichier)</span></div>
+          <p className="hint mt-0.5">Le génome est téléchargé depuis son numéro GCA_ ; la 16S déposée sert aux arbres 16S. Les numéros sont recopiés dans le manuscrit (Table 1, description, disponibilité des données).</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <input className="input min-w-56 flex-1" placeholder="Nom, ex. Streptomonospora sp. ABC12" value={newAcc.name}
+              onChange={(e) => setNewAcc({ ...newAcc, name: e.target.value })} />
+            <input className="input w-44" placeholder="N° génome (GCA_…)" value={newAcc.accG}
+              onChange={(e) => setNewAcc({ ...newAcc, accG: e.target.value })} />
+            <input className="input w-40" placeholder="N° 16S (facultatif)" value={newAcc.acc16}
+              onChange={(e) => setNewAcc({ ...newAcc, acc16: e.target.value })} />
+            <button type="button" className="btn-secondary" disabled={busy || !newAcc.name.trim() || !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim())}
+              onClick={() => { setAccStrains((l) => [...l, newAcc]); setNewAcc({ name: "", accG: "", acc16: "" }); }}>Ajouter</button>
+          </div>
+          {newAcc.accG.trim() !== "" && !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim()) && (
+            <p className="mt-1 text-xs text-rose-600">Format attendu : GCA_000000000.1 (ou GCF_…)</p>
+          )}
+          {accStrains.length > 0 && (
+            <ul className="mt-3 divide-y divide-slate-200 text-sm">
+              {accStrains.map((a, i) => (
+                <li key={i} className="flex items-center gap-3 py-1.5">
+                  <span className="flex-1">{a.name}</span>
+                  <span className="font-mono text-xs text-slate-500">{a.accG}{a.acc16 ? ` · 16S ${a.acc16}` : ""}</span>
+                  {!busy && <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setAccStrains((l) => l.filter((_, j) => j !== i))}>✕</button>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {(genomes.length > 0 || accStrains.length > 0) && (
           <label className="mt-4 flex items-start gap-2 text-sm">
             <input type="checkbox" className="mt-0.5" checked={closestOnly} onChange={(e) => setClosestOnly(e.target.checked)} />
             <span>Ne garder que les <b>{nClosest}</b> espèces les plus proches de mes génomes <span className="text-slate-400">(utile pour un grand genre)</span></span>
