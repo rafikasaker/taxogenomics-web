@@ -335,11 +335,26 @@ def lpsn_species_record(ctx, slug):
     }
 
 
+def _lpsn_slug(u):
+    m = re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/([^/?#]+)", str(u or ""), re.I)
+    return (m.group(1).lower(), m.group(2).lower()) if m else None
+
+
 def extra_lpsn_urls(ctx):
     x = ctx.cfg.get("extra_lpsn_urls") or []
     if isinstance(x, str):
         x = re.split(r"[\s,;]+", x)
-    return [u.strip().rstrip("/") for u in x if re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/", u or "")]
+    out = [u.strip().rstrip("/") for u in x if re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/", u or "")]
+    # le lien du groupe externe n'est pas un taxon à étudier : collé aussi dans « liens supplémentaires », il ferait de
+    # l'outgroup une espèce focale (et ajouterait tout son genre au groupe interne)
+    og = _lpsn_slug(ctx.cfg.get("outgroup"))
+    if og:
+        kept = [u for u in out if _lpsn_slug(u) != og]
+        if len(kept) < len(out):
+            log.warning("[LPSN] Le lien du groupe externe figurait aussi dans les liens LPSN supplémentaires : ignoré "
+                        "(il sert uniquement d'outgroup)")
+        out = kept
+    return out
 
 
 def step_lpsn(ctx):
@@ -946,6 +961,9 @@ def step_genomes(ctx):
             except Exception:
                 pass
         og = choose_outgroup(ctx, sp, [s_ for s_ in sizes if s_ > 0])
+    if og and any(r_.get("species") == og["name"] for r_ in rows):
+        log.warning(f"[Outgroup] {og['name']} fait aussi partie du groupe étudié : retiré du groupe interne, gardé comme outgroup")
+        rows = [r_ for r_ in rows if r_.get("species") != og["name"]]
     if og:
         rows.append({"assembly": og["assembly"], "species": og["name"], "strain": og.get("strain", ""),
                      "authority": og.get("authority", ""), "acc_16S": og.get("accession_16S", ""),
@@ -1794,8 +1812,11 @@ def run_fastaai(ctx, ids):
     if gdir.exists():
         shutil.rmtree(gdir)
     gdir.mkdir()
+    ids = list(dict.fromkeys(ids))  # un même génome ne peut figurer qu'une fois
     for i in ids:
         src = genome_file(ctx, i)
+        if (gdir / f"{i}.fasta").exists():
+            continue
         try:
             os.symlink(src, gdir / f"{i}.fasta")
         except OSError:
@@ -2199,10 +2220,12 @@ def step_ani(ctx):
     files = {i: genome_file(ctx, i) for i in ids}
     focal = [l.strip() for l in ctx.p("infos", "especes_focales.txt").read_text().splitlines() if l.strip()] \
         if ctx.p("infos", "especes_focales.txt").exists() else []
-    focal_ids = [safe_id(f) for f in focal if safe_id(f) in ids]
+    og_ids = list(gt.loc[gt.role == "outgroup", "id"])
+    if any(safe_id(f) in og_ids for f in focal):
+        log.warning("[ANI] Une espèce focale est aussi le groupe externe : elle est traitée seulement comme outgroup")
+    focal_ids = [safe_id(f) for f in focal if safe_id(f) in ids and safe_id(f) not in og_ids]
     if focal_ids or (user_ids and ctx.cfg.get("user_genomes_closest_only", False)):
         focal_ids += [u for u in user_ids if u not in focal_ids]
-    og_ids = list(gt.loc[gt.role == "outgroup", "id"])
     # --- sélection focale : focal vs tous, puis N plus proches
     if focal_ids:
         n = int(ctx.cfg.get("n_closest", 20))
@@ -6352,34 +6375,97 @@ def chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries,
     fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
     plt.close(fig)
     # dot plot des marqueurs (Fig. S1)
-    gl = list(gen_arr)
-    cols_ = queries[:1] + gl
-    fig, ax = plt.subplots(figsize=(1.0 + 0.75 * len(cols_), 0.36 * len(tS1) + 2.2))
+    chemo_dotplot(ctx, tS1, gen_arr, queries)
+
+
+CHEMO_GROUP_LABELS = {"Menaquinone, classical pathway": "MK, classical", "Menaquinone, futalosine pathway": "MK, futalosine"}
+
+
+def _strain_mathtext(name):
+    """« Actinopolyspora sp. H148T » -> « H148$^{\\mathrm{T}}$ » (code de souche seul, T en exposant)."""
+    nm = str(name or "query strain").strip()
+    code = nm.split()[-1] if (" sp. " in nm or " sp " in nm) else nm
+    code = code.replace("$", "")
+    if len(code) > 2 and code.endswith("T") and not code.endswith("ST"):
+        return code[:-1] + r"$^{\mathrm{T}}$"
+    return code
+
+
+def chemo_dotplot(ctx, tS1, gen_arr, queries):
+    with plt.rc_context({"font.family": "DejaVu Sans", "mathtext.fontset": "dejavusans", "mathtext.default": "regular"}):
+        _chemo_dotplot(ctx, tS1, gen_arr, queries)
+
+
+def _chemo_dotplot(ctx, tS1, gen_arr, queries):
+    """Fig. S1 au format du modèle du labo : souche étudiée (présent/absent) + % des souches types de chaque genre,
+    groupes de voies métaboliques en accolades à droite, légende des symboles en bas."""
+    from matplotlib.lines import Line2D
     cmap = plt.cm.Blues
-    for i, r in tS1.reset_index(drop=True).iterrows():
-        y = len(tS1) - 1 - i
-        for j, c in enumerate(cols_):
-            if c in queries:
-                ax.scatter(j, y, s=80, facecolor="#08306b" if r[c] == "+" else "white", edgecolor="#08306b", lw=1.2)
-            else:
-                a, b = map(int, r[c].split("/"))
-                pct = 100 * a / b if b else 0
-                ax.scatter(j, y, s=25 + 1.3 * pct, color=cmap(0.25 + 0.75 * pct / 100), edgecolor="#08306b", lw=0.4)
-                ax.text(j + 0.22, y, f"{pct:.0f}", va="center", fontsize=5.5)
-    ax.set_yticks(range(len(tS1)))
-    ax.set_yticklabels([f"{g} ({e})" for g, e in zip(tS1["Gene"][::-1], tS1["EC"][::-1])], fontsize=7, fontstyle="italic")
-    ax.set_xticks(range(len(cols_)))
-    ax.set_xticklabels([c if c in queries else f"{c} (n = {len(gen_arr[c])})" for c in cols_], rotation=45, ha="left",
-                       fontsize=7, fontstyle="italic")
-    ax.xaxis.tick_top()
-    ax.set_xlim(-0.6, len(cols_) - 0.2)
-    ax.set_ylim(-0.8, len(tS1) - 0.2)
+    NAVY, EDGE, PCT = "#08306b", "#4a4a4a", "#333333"
+    size = lambda pct: 15 + 1.95 * pct                     # surface du point (pt²) selon le %
+    colr = lambda pct: cmap(0.25 + 0.75 * pct / 100)
+    S_STRAIN = 175
+    T = tS1.reset_index(drop=True)
+    gl = list(gen_arr)
+    q0 = queries[0] if queries else None
+    cols_ = ([q0] if q0 else []) + gl
+    n, m = len(T), len(cols_)
+    W = 1.9 + 0.62 * m + 1.25
+    H = 0.31 * n + 2.6
+    fig = plt.figure(figsize=(W, H))
+    ax = fig.add_axes([1.75 / W, 1.15 / H, (0.62 * m) / W, (0.31 * n) / H])
+    ax.set_xlim(-0.5, m - 0.5)
+    ax.set_ylim(-0.6, n - 0.4)
     for sp_ in ax.spines.values():
         sp_.set_visible(False)
-    ax.axvline(0.5, color="grey", lw=0.6)
-    for b_ in [i for i in range(1, len(tS1)) if tS1["Pathway"].iloc[i] != tS1["Pathway"].iloc[i - 1]]:
-        ax.axhline(len(tS1) - b_ - 0.5, color="grey", lw=0.4)
-    ax.text(0, -1.6, f"{q0 or 'query strain'}: ● present  ○ absent;  genera: % of type strains (dot size and colour)", fontsize=6.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for i, r in T.iterrows():
+        y = n - 1 - i
+        for j, c in enumerate(cols_):
+            if c == q0:
+                pres = str(r[c]).strip() == "+"
+                ax.scatter(j, y, s=S_STRAIN, facecolor=NAVY if pres else "white", edgecolor=NAVY,
+                           linewidth=0.8 if pres else 2.0, zorder=3)
+            else:
+                a_, b_ = map(int, str(r[c]).split("/"))
+                pct = 100 * a_ / b_ if b_ else 0
+                ax.scatter(j, y, s=size(pct), color=colr(pct), edgecolor=EDGE, linewidth=0.6, zorder=3)
+                ax.text(j + 0.27, y, f"{pct:.0f}", va="center", ha="left", fontsize=6.5, color=PCT)
+        # étiquette du gène : nom en italique (sauf s'il commence par un chiffre, ex. 4CL), EC en romain
+        gname, ec = str(r["Gene"]), str(r["EC"])
+        lab = (gname if gname[:1].isdigit() else r"$\it{" + gname + "}$") + f" ({ec})"
+        ax.text(-0.75, y, lab, ha="right", va="center", fontsize=8.5)
+    # en-têtes inclinés
+    for j, c in enumerate(cols_):
+        if c == q0:
+            lab = _strain_mathtext(c)
+        else:
+            lab = r"$\it{" + str(c).replace(" ", r"\ ") + "}$" + f" (n = {len(gen_arr[c])})"
+        ax.text(j - 0.15, n - 0.15, lab, rotation=30, ha="left", va="bottom", fontsize=8.5, rotation_mode="anchor")
+    # séparateur vertical souche | genres
+    if q0:
+        ax.plot([0.5, 0.5], [-0.6, n - 0.35], color="black", lw=0.9, clip_on=False)
+    # groupes : traits fins gris entre groupes + accolades à droite
+    paths = list(T["Pathway"])
+    starts = [0] + [i for i in range(1, n) if paths[i] != paths[i - 1]]
+    ends = starts[1:] + [n]
+    for b0 in starts[1:]:
+        yb = n - b0 - 0.5
+        ax.plot([-0.95 if q0 else -0.5, m - 0.15], [yb, yb], color="#d0d0d0", lw=0.8, clip_on=False, zorder=1)
+    xb = m - 0.05
+    for s0, e0 in zip(starts, ends):
+        ytop, ybot = n - 1 - s0 + 0.35, n - e0 - 0.35
+        ax.plot([xb, xb + 0.12, xb + 0.12, xb], [ytop, ytop, ybot, ybot], color="black", lw=1.1, clip_on=False)
+        ax.text(xb + 0.3, (ytop + ybot) / 2, CHEMO_GROUP_LABELS.get(paths[s0], paths[s0]), va="center", ha="left", fontsize=8.5)
+    # légende
+    st = _strain_mathtext(q0) if q0 else "query strain"
+    fig.text(0.5, 0.86 / H, f"Strain {st}: present or absent;  genera: % of type strains", ha="center", va="bottom", fontsize=7.5)
+    hd = [Line2D([], [], ls="", marker="o", ms=np.sqrt(S_STRAIN), mfc=NAVY, mec=NAVY, mew=0.8),
+          Line2D([], [], ls="", marker="o", ms=np.sqrt(S_STRAIN), mfc="white", mec=NAVY, mew=2.0)]
+    hd += [Line2D([], [], ls="", marker="o", ms=np.sqrt(size(p_)), mfc=colr(p_), mec=EDGE, mew=0.6) for p_ in (10, 50, 100)]
+    fig.legend(hd, ["present", "absent", "10 %", "50 %", "100 %"], loc="upper center", bbox_to_anchor=(0.5, 0.76 / H),
+               ncol=5, frameon=False, fontsize=7.5, handletextpad=0.6, columnspacing=1.6, borderaxespad=0)
     out = ctx.d["chemo"] / "FigS_chemotax_dotplot.png"
     fig.savefig(out, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out))
