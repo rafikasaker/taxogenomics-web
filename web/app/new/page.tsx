@@ -19,8 +19,8 @@ export default function NewAnalysis() {
   const router = useRouter();
   const [url, setUrl] = useState("");
   const [genomes, setGenomes] = useState<G[]>([]);
-  const [accStrains, setAccStrains] = useState<{ name: string; accG: string; acc16: string }[]>([]);
-  const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "" });
+  const [accStrains, setAccStrains] = useState<{ name: string; accG: string; acc16: string; source: string }[]>([]);
+  const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "", source: "" });
   const [nClosest, setNClosest] = useState(20);
   const [closestOnly, setClosestOnly] = useState(false);
   const [synonyms, setSynonyms] = useState(false);
@@ -128,7 +128,7 @@ export default function NewAnalysis() {
             user_genomes_closest_only: closestOnly,
             user_accessions: Object.fromEntries(genomes.filter((g) => g.role === "strain" && (g.acc16?.trim() || g.accG?.trim()))
               .map((g) => [`${stem(g.file.name)}.fasta`, { acc_16S: g.acc16?.trim() || "", assembly: g.accG?.trim() || "" }])),
-            user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim() })),
+            user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim(), source: a.source || asmSource })),
             include_lpsn_synonyms: synonyms,
             download_pdf: pdf,
             email: email || undefined,
@@ -373,16 +373,21 @@ export default function NewAnalysis() {
         )}
         <div className="mt-5 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
           <div className="text-sm font-medium text-slate-700">Souche déjà déposée sur NCBI <span className="font-normal text-slate-400">(sans fichier)</span></div>
-          <p className="hint mt-0.5">Le génome est téléchargé depuis son numéro GCA_ ; la 16S déposée sert aux arbres 16S. Les numéros sont recopiés dans le manuscrit (Table 1, description, disponibilité des données).</p>
+          <p className="hint mt-0.5">Le génome est téléchargé depuis GenBank (GCA_) ou RefSeq (GCF_) selon votre choix : un numéro GCA_ est converti en son équivalent GCF_ (et inversement) quand il existe, et c&apos;est ce numéro qui est cité. La 16S déposée sert aux arbres 16S. Les numéros sont recopiés dans le manuscrit (Table 1, description, disponibilité des données).</p>
           <div className="mt-2 flex flex-wrap gap-2">
             <input className="input min-w-56 flex-1" placeholder="Nom, ex. Streptomonospora sp. ABC12" value={newAcc.name}
               onChange={(e) => setNewAcc({ ...newAcc, name: e.target.value })} />
-            <input className="input w-44" placeholder="N° génome (GCA_…)" value={newAcc.accG}
+            <input className="input w-44" placeholder="N° génome (GCA_ ou GCF_)" value={newAcc.accG}
               onChange={(e) => setNewAcc({ ...newAcc, accG: e.target.value })} />
+            <select className="input w-auto" value={newAcc.source || asmSource} title="Base dont le génome est téléchargé"
+              onChange={(e) => setNewAcc({ ...newAcc, source: e.target.value })}>
+              <option value="genbank">GenBank (GCA_)</option>
+              <option value="refseq">RefSeq (GCF_)</option>
+            </select>
             <input className="input w-40" placeholder="N° 16S (facultatif)" value={newAcc.acc16}
               onChange={(e) => setNewAcc({ ...newAcc, acc16: e.target.value })} />
             <button type="button" className="btn-secondary" disabled={busy || !newAcc.name.trim() || !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim())}
-              onClick={() => { setAccStrains((l) => [...l, newAcc]); setNewAcc({ name: "", accG: "", acc16: "" }); }}>Ajouter</button>
+              onClick={() => { setAccStrains((l) => [...l, { ...newAcc, source: newAcc.source || asmSource }]); setNewAcc({ name: "", accG: "", acc16: "", source: "" }); }}>Ajouter</button>
           </div>
           {newAcc.accG.trim() !== "" && !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim()) && (
             <p className="mt-1 text-xs text-rose-600">Format attendu : GCA_000000000.1 (ou GCF_…)</p>
@@ -392,7 +397,7 @@ export default function NewAnalysis() {
               {accStrains.map((a, i) => (
                 <li key={i} className="flex items-center gap-3 py-1.5">
                   <span className="flex-1">{a.name}</span>
-                  <span className="font-mono text-xs text-slate-500">{a.accG}{a.acc16 ? ` · 16S ${a.acc16}` : ""}</span>
+                  <span className="font-mono text-xs text-slate-500">{a.accG} · {a.source === "refseq" ? "RefSeq" : "GenBank"}{a.acc16 ? ` · 16S ${a.acc16}` : ""}</span>
                   {!busy && <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setAccStrains((l) => l.filter((_, j) => j !== i))}>✕</button>}
                 </li>
               ))}
