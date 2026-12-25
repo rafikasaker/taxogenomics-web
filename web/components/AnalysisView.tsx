@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import StatusBadge from "@/components/StatusBadge";
 import { STEPS, parseLpsn, type Analysis, type FileRef } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
+import EvidencePanel, { QcSummary } from "@/components/Evidence";
 
 const fileUrl = (f: FileRef, dl = false) => `/api/file?path=${encodeURIComponent(f.path)}${dl ? "&dl=1" : ""}`;
 
@@ -28,6 +29,7 @@ const FOLDERS: Record<string, string> = {
   "03_Articles/PDF": "Articles (PDF en accès libre)",
   "02_Sequences_16S_rRNA": "Séquences 16S",
   "04_TYGS": "TYGS",
+  "10_Quality_and_Consistency": "Qualité et cohérence",
   "04_TYGS/a_soumettre": "Génomes à téléverser sur TYGS",
   "00_Infos": "Journal",
   archive: "Archive complète",
@@ -116,7 +118,8 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
   const manuscript = files.find((f) => f.folder === "08_Article_IJSEM" && /^Manuscri/.test(f.name) && f.name.endsWith(".docx"));
   const pick = (folder: string, re: RegExp) => files.find((f) => f.folder === folder && re.test(f.name));
   const docs: [string, string, FileRef | undefined][] = [
-    ["Manuscrit IJSEM (Word)", "Article complet en anglais, au format du modèle ; passages jaunes à compléter", manuscript],
+    ["Manuscrit (Word)", "Article complet en anglais, adapté à la revue choisie ; figures et tableaux numérotés dans l'ordre de citation ; passages jaunes à compléter", manuscript],
+    ["Matériel supplémentaire (Word)", "Figures S, tableaux S (dont Table S1 : 16S déposé / génome) et légendes des datasets, au format du modèle", pick("08_Article_IJSEM", /^Supplementary_material\.docx$/)],
     ["Méthodologie et références (Word)", "Chaque analyse : logiciel, version, paramètres, date, référence", pick("08_Article_IJSEM", /^Methodology.*\.docx$/)],
     ["Tables 1 à 4 (Word)", "Tableaux au format IJSEM", pick("07_Tableaux", /^Tables\.docx$/)],
     ["Alignement 16S — Dataset S2 (PDF)", "Alignement lisible des séquences utilisées pour les arbres 16S", pick("02_Sequences_16S_rRNA", /^Dataset_S2_16S_alignment\.pdf$/)],
@@ -124,6 +127,9 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
     ["Origine des séquences 16S", "Sanger / GenBank / extraite du génome, pour chaque souche", pick("02_Sequences_16S_rRNA", /^16S_sequence_sources\.tsv$/)],
     ["Caractères des espèces (Excel)", "Extraits des descriptions originales — à vérifier", pick("03_Articles", /^Literature_traits\.xlsx$/)],
     ["Interprétation taxonomique (Excel)", "Verdict pour chaque paire / chaque souche", pick("07_Tableaux", /^Taxonomic_interpretation\.xlsx$/)],
+    ["Rapport de cohérence (Word)", "Matrice des preuves, conflits et seuils", pick("10_Quality_and_Consistency", /^Consistency_report\.docx$/)],
+    ["Qualité des génomes (Excel)", "Complétude, contamination, doublons", pick("10_Quality_and_Consistency", /^Genome_quality\.xlsx$/)],
+    ["POCPu (Excel)", "Rang du genre", pick("10_Quality_and_Consistency", /^POCPu\.xlsx$/)],
     ["Matrices ANI / AAI / dDDH (Excel)", "Toutes les valeurs", pick("07_Tableaux", /^Full_matrices.*\.xlsx$/)],
     ["Chimiotaxonomie — sections Méthodes/Résultats (Word)", "Texte prêt à insérer, avec références", pick("09_Chemotaxonomy", /^Chemotaxonomy_sections\.docx$/)],
     ["Chimiotaxonomie — Table S1 marqueurs (Excel)", "Présence des enzymes diagnostiques par genre", pick("09_Chemotaxonomy", /^TableS1.*\.xlsx$/)],
@@ -279,6 +285,8 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
                   </div>
                 ))}
               </div>
+              {(a.results.coherence ?? []).length > 0 && <EvidencePanel items={a.results.coherence!} qc={a.results.qc} />}
+              {(a.results.qc ?? []).length > 0 && <QcSummary qc={a.results.qc!} />}
               {(a.results.interpretation ?? []).length > 0 ? (
                 <div className="grid gap-3 md:grid-cols-2">
                   {a.results.interpretation!.map((r, i) => <Verdict key={i} r={r} />)}
