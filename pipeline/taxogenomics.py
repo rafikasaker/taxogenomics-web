@@ -781,12 +781,39 @@ def user_accessions(ctx):
         if isinstance(v, dict):
             out[re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(fn)).name).lower()] = {"acc_16S": _acc_clean(v.get("acc_16S"), "16S"),
                                                "acc_genome": _acc_clean(v.get("assembly") or v.get("acc_genome"), "genome")}
+    resolved = {}
+    try:
+        rf = user_genome_dir(ctx) / ".accessions_resolues.json"
+        resolved = json.loads(rf.read_text()) if rf.exists() else {}
+    except Exception:
+        resolved = {}
     for st in ctx.cfg.get("user_accession_strains") or []:
         if isinstance(st, dict) and str(st.get("name", "")).strip():
             fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
-            out[fn.lower()] = {"acc_16S": _acc_clean(st.get("acc_16S"), "16S"),
-                               "acc_genome": _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")}
+            ag = _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")
+            out[fn.lower()] = {"acc_16S": _acc_clean(st.get("acc_16S"), "16S"), "acc_genome": resolved.get(fn.lower(), ag)}
     return out
+
+
+def assembly_in_source(ctx, acc, src):
+    """Numéro d'assemblage dans la base choisie : genbank -> GCA_, refseq -> GCF_ (assemblage apparié NCBI).
+    Si l'équivalent n'existe pas (pas de version RefSeq, par ex.), le numéro donné est gardé, avec un avertissement."""
+    want = "GCF_" if src == "refseq" else "GCA_"
+    if acc.startswith(want):
+        return acc
+    try:
+        hdr = {"api-key": ctx.api_key} if ctx.api_key else {}
+        js = http_get(ctx, f"{NCBI_DS}/genome/accession/{acc}/dataset_report", headers=hdr).json()
+        reps = js.get("reports") or []
+        pair = str((reps[0] if reps else {}).get("paired_accession", "") or "")
+    except Exception as e:
+        log.warning(f"[Mes génomes] {acc} : NCBI injoignable pour trouver l'équivalent {want} ({e})")
+        return acc
+    if pair.startswith(want):
+        return pair
+    log.warning(f"[Mes génomes] {acc} : pas d'équivalent {'RefSeq (GCF_)' if want == 'GCF_' else 'GenBank (GCA_)'} sur NCBI ; "
+                f"le numéro donné est utilisé")
+    return acc
 
 
 def fetch_user_accession_strains(ctx):
@@ -798,14 +825,35 @@ def fetch_user_accession_strains(ctx):
         if not (isinstance(st, dict) and str(st.get("name", "")).strip()):
             continue
         fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
-        acc = meta.get(fn.lower(), {}).get("acc_genome")
+        acc = _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")
+        src = str(st.get("source") or ctx.cfg.get("assembly_source", "genbank")).lower()
+        if acc:
+            acc2 = assembly_in_source(ctx, acc, src)
+            if acc2 != acc:
+                log.info(f"[Mes génomes] {st['name']} : {acc} -> {acc2} ({'RefSeq' if src == 'refseq' else 'GenBank'})")
+                acc = acc2
+                st["_resolved"] = acc2
         out = d / fn
+        try:
+            prev = json.loads((d / ".accessions_resolues.json").read_text()).get(fn.lower()) if (d / ".accessions_resolues.json").exists() else None
+        except Exception:
+            prev = None
+        if acc and prev and prev != acc and out.exists():
+            out.unlink()  # numéro ou base changés : nouveau téléchargement
         if acc and not (out.exists() and out.stat().st_size > 1000):
             log.info(f"[Mes génomes] {st['name']} : téléchargement du génome {acc} (NCBI)")
             if not download_assembly(ctx, acc, out):
                 log.warning(f"[Mes génomes] {acc} : génome introuvable sur NCBI — vérifiez le numéro")
         elif not acc:
             log.warning(f"[Mes génomes] {st['name']} : aucun numéro de génome (GCA_/GCF_) valide — souche ignorée")
+        if acc:
+            rf = d / ".accessions_resolues.json"
+            try:
+                cur = json.loads(rf.read_text()) if rf.exists() else {}
+            except Exception:
+                cur = {}
+            cur[fn.lower()] = acc
+            rf.write_text(json.dumps(cur, indent=1))
     for f in user_genome_files(ctx):
         if is_user_outgroup(f):
             continue
