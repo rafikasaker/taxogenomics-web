@@ -35,6 +35,13 @@ export default function NewAnalysis() {
   const [coreHmm, setCoreHmm] = useState("bac120");
   const [coreTrim, setCoreTrim] = useState("strict");
   const [chemoGenera, setChemoGenera] = useState("");
+  const [aniTool, setAniTool] = useState("fastani");
+  const [pocpN, setPocpN] = useState(5);
+  const [studyType, setStudyType] = useState("auto");
+  const [journal, setJournal] = useState("IJSEM");
+  const [outgroupUrl, setOutgroupUrl] = useState("");
+  const [asmSource, setAsmSource] = useState("genbank");
+  const [extraUrls, setExtraUrls] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const parsed = useMemo(() => parseLpsn(url), [url]);
@@ -106,6 +113,9 @@ export default function NewAnalysis() {
             heatmap_decimals: decimals,
             core_tree: coreTree, core_tree_app: coreApp, core_hmm: coreHmm, core_trim: coreTrim,
             chemotax_genera: chemoGenera || undefined,
+            ani_tool: aniTool, pocp_n: pocpN,
+            study_type: studyType, journal, outgroup: outgroupUrl.trim() || "auto", assembly_source: asmSource,
+            extra_lpsn_urls: extraUrls.split(/\s+/).map((s) => s.trim()).filter((s) => /lpsn\.dsmz\.de\/(genus|family|species|order|class)\//.test(s)),
           },
         }),
       });
@@ -153,6 +163,55 @@ export default function NewAnalysis() {
           ))}
         </div>
         <p className="hint mt-3">Sur lpsn.dsmz.de, ouvrez la page du genre ou de l&apos;espèce et copiez l&apos;adresse du navigateur.</p>
+        <div className="mt-4">
+          <label className="label">Autres liens LPSN à analyser ensemble <span className="font-normal text-slate-400">(facultatif, un par ligne)</span></label>
+          <textarea className="input min-h-16 font-mono text-xs" value={extraUrls} onChange={(e) => setExtraUrls(e.target.value)}
+            placeholder={"https://lpsn.dsmz.de/genus/paeniglutamicibacter\nhttps://lpsn.dsmz.de/species/arthrobacter-vasquezii"} />
+          <p className="hint mt-1">Pour comparer plusieurs genres (reclassification, transfert de genre) ou plusieurs espèces focales dans une même analyse.</p>
+        </div>
+        <div className="mt-5 grid gap-5 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <label className="label">Nature du travail</label>
+            <div className="mt-1 grid gap-2 sm:grid-cols-4">
+              {([
+                ["novel", "Description de nouveau(x) taxon(s)", "souche(s) à décrire : sp. nov., gen. nov."],
+                ["reclassification", "Reclassification", "synonymie, sous-espèces, transfert de genre"],
+                ["comparative", "Étude comparative", "analyse génomique d'un genre, sans proposition"],
+                ["auto", "Détection automatique", "selon les résultats ANI / dDDH"],
+              ] as const).map(([v, lab, hint]) => (
+                <button type="button" key={v} onClick={() => setStudyType(v)}
+                  className={`rounded-xl px-3 py-2.5 text-left text-sm ring-1 ${studyType === v ? "bg-teal-700 text-white ring-teal-700" : "bg-white text-slate-700 ring-slate-200 hover:bg-slate-50"}`}>
+                  <div className="font-medium">{lab}</div>
+                  <div className={`text-xs ${studyType === v ? "text-teal-100" : "text-slate-400"}`}>{hint}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <label className="label">Revue visée</label>
+            <select className="input" value={journal} onChange={(e) => setJournal(e.target.value)}>
+              <option value="IJSEM">IJSEM (références numérotées)</option>
+              <option value="CURRMICROBIOL">Current Microbiology (références numérotées)</option>
+              <option value="ARCHMICROBIOL">Archives of Microbiology (auteur–année)</option>
+              <option value="ANTONIE">Antonie van Leeuwenhoek (auteur–année)</option>
+              <option value="BIOLOGIA">Biologia (auteur–année)</option>
+            </select>
+            <p className="hint mt-1">Style des citations et de la bibliographie, limites du résumé, rappels des instructions aux auteurs.</p>
+          </div>
+          <div>
+            <label className="label">Groupe externe (outgroup)</label>
+            <input className="input" placeholder="auto  —  ou lien LPSN, ex. https://lpsn.dsmz.de/species/micrococcus-luteus"
+              value={outgroupUrl} onChange={(e) => setOutgroupUrl(e.target.value)} />
+            <p className="hint mt-1">Lien LPSN d&apos;une espèce (ou de l&apos;espèce type d&apos;un genre). Vide = choix automatique (genre voisin, jamais un endosymbionte).</p>
+          </div>
+          <div>
+            <label className="label">Assemblages téléchargés</label>
+            <select className="input" value={asmSource} onChange={(e) => setAsmSource(e.target.value)}>
+              <option value="genbank">GenBank (GCA_…)</option>
+              <option value="refseq">RefSeq (GCF_…) si disponible</option>
+            </select>
+          </div>
+        </div>
       </section>
 
       <section className="card p-6">
@@ -278,6 +337,18 @@ export default function NewAnalysis() {
               <option value={1}>1 décimale (95.3)</option>
               <option value={2}>2 décimales (95.32)</option>
             </select>
+          </div>
+          <div>
+            <label className="label">Calcul de l&apos;ANI</label>
+            <select className="input" value={aniTool} onChange={(e) => setAniTool(e.target.value)}>
+              <option value="fastani">FastANI (défaut, le plus cité)</option>
+              <option value="skani">skani (plus rapide, robuste sur les génomes fragmentés)</option>
+            </select>
+          </div>
+          <div>
+            <label className="label">POCPu (rang du genre) : espèces voisines comparées</label>
+            <input type="number" min={2} max={15} className="input" value={pocpN} onChange={(e) => setPocpN(Number(e.target.value) || 5)} />
+            <p className="hint mt-1">Calculé pour vos souches contre les N souches types les plus proches, et entre ces souches types.</p>
           </div>
           <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
             <div className="mb-2 text-sm font-semibold">Arbre du core génome (EasyCGTree)</div>
