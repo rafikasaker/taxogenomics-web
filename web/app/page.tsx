@@ -2,6 +2,8 @@ import Link from "next/link";
 import { db } from "@/lib/supabase";
 import StatusBadge from "@/components/StatusBadge";
 import { parseLpsn, type Analysis } from "@/lib/steps";
+import { currentUser } from "@/lib/auth";
+import { redirect } from "next/navigation";
 
 export const dynamic = "force-dynamic";
 
@@ -9,13 +11,18 @@ function fmt(d: string) {
   return new Date(d).toLocaleString("fr-FR", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
 }
 
-export default async function Home() {
-  const { data, error } = await db()
+export default async function Home({ searchParams }: { searchParams: Promise<{ tout?: string }> }) {
+  const user = await currentUser();
+  if (!user) redirect("/login");
+  const showAll = user.isAdmin && (await searchParams).tout === "1";
+  let q = db()
     .from("taxo_analyses")
-    .select("id,created_at,title,lpsn_url,status,step,results->paires,results->interpretation,user_genomes")
+    .select("id,created_at,title,lpsn_url,status,step,results->paires,results->interpretation,user_genomes,user_email")
     .order("created_at", { ascending: false })
     .limit(200);
-  const rows = (data ?? []) as unknown as (Analysis & { paires?: unknown[]; interpretation?: unknown[] })[];
+  if (!showAll) q = q.eq("user_id", user.id);
+  const { data, error } = await q;
+  const rows = (data ?? []) as unknown as (Analysis & { paires?: unknown[]; interpretation?: unknown[]; user_email?: string | null })[];
   return (
     <div>
       <section className="mb-8 overflow-hidden rounded-3xl bg-gradient-to-br from-teal-800 via-teal-700 to-cyan-700 px-8 py-10 text-white shadow-lg">
@@ -29,7 +36,14 @@ export default async function Home() {
         </Link>
       </section>
 
-      <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-500">Mes analyses</h2>
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{showAll ? "Toutes les analyses" : "Mes analyses"}</h2>
+        {user.isAdmin && (
+          <Link href={showAll ? "/" : "/?tout=1"} className="text-xs font-medium text-teal-700 hover:underline">
+            {showAll ? "Voir seulement les miennes" : "Voir les analyses de tous les utilisateurs"}
+          </Link>
+        )}
+      </div>
       {error && <p className="card p-5 text-sm text-rose-700">Base de données inaccessible : {error.message}</p>}
       {!error && rows.length === 0 && (
         <div className="card p-10 text-center text-slate-500">Aucune analyse pour l&apos;instant.</div>
@@ -49,7 +63,10 @@ export default async function Home() {
                       <span className="text-xs text-slate-500">+ {r.user_genomes.length} génome(s) personnel(s)</span>
                     )}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">{fmt(r.created_at)}</div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    {fmt(r.created_at)}
+                    {showAll && <span className="ml-2 text-slate-400">· {r.user_email ?? "ancienne analyse (sans propriétaire)"}</span>}
+                  </div>
                 </div>
                 <div className="flex items-center gap-3">
                   {r.status !== "queued" && r.status !== "running" && n > 0 && (
