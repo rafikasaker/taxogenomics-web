@@ -26,6 +26,7 @@ dependencies:
   - openpyxl
   - python-docx
   - pypdf
+  - poppler
   - lxml
   - requests
   - pyyaml

@@ -4333,6 +4333,15 @@ def similarity_check(ctx, docx_path):
         z = np.load(ref, allow_pickle=False)
         for k in z.files:
             corpus[f"model article {k}"] = set(z[k].tolist())
+    mdir = Path(str(ctx.cfg.get("model_articles_dir", "modeles_articles") or "modeles_articles")).expanduser()
+    for f in sorted(mdir.glob("*.pdf")) if mdir.exists() else []:
+        try:
+            r = subprocess.run(["pdftotext", str(f), "-"], capture_output=True, text=True) if which("pdftotext") else None
+            txt = r.stdout if r is not None else pdf_text(f, ctx.p("infos", f"model_{safe_id(f.stem)}.txt"))
+            if txt.strip():
+                corpus[f"your model article {f.stem}"] = set(sim_shingles(txt))
+        except Exception:
+            pass
     for f in sorted(ctx.p("articles", "text").glob("*.txt")) if ctx.p("articles", "text").exists() else []:
         try:
             corpus[f.stem] = set(sim_shingles(f.read_text(errors="ignore")))
@@ -4381,6 +4390,119 @@ def similarity_check(ctx, docx_path):
              f"({len(corpus)} articles) ; {int((df['Overlap (%)'] > 15).sum()) if len(df) else 0} paragraphe(s) > 15 % "
              f"-> 08_Article_IJSEM/{out.name}")
     return glob_
+
+
+# =====================================================================
+#  ARTICLE MODÈLE : structure (titres de sections) reprise dans le manuscrit
+# =====================================================================
+HEAD_PATTERNS = [
+    ("abstract", r"abstract"),
+    ("introduction", r"introduction|background"),
+    ("methods", r"(?:materials? and )?methods?|experimental procedures"),
+    ("results_discussion", r"results and discussions?"),
+    ("results", r"results"),
+    ("discussion", r"discussion"),
+    ("taxonomic_conclusions", r"taxonomic conclusions?|taxonomic proposals?"),
+    ("conclusion", r"conclusions?(?: and (?:future )?perspectives)?|concluding remarks"),
+    ("description", r"(?:emended )?description of .{3,90}"),
+    ("acknowledgements", r"acknowledge?ments?"),
+    ("funding", r"funding(?: information)?"),
+    ("contributions", r"author(?:s’|s'|s)? contributions?|author contributions?"),
+    ("conflicts", r"conflicts? of interests?|competing interests?|declarations?(?: of interests?)?"),
+    ("ethics", r"ethic(?:s|al) (?:statement|approval)|ethics approval.*"),
+    ("data", r"data availability(?: statement)?"),
+    ("references", r"references|literature cited"),
+]
+
+
+def model_structure(pdf):
+    """Titres de sections d'un article modèle (dans l'ordre), avec leur casse : sert à nommer et présenter les sections
+    du manuscrit comme dans le modèle."""
+    txt = ""
+    if which("pdftotext"):
+        r = subprocess.run(["pdftotext", "-l", "40", str(pdf), "-"], capture_output=True, text=True)
+        txt = r.stdout or ""
+    if not txt.strip():
+        try:
+            from pypdf import PdfReader
+            txt = "\n".join((pg.extract_text() or "") for pg in PdfReader(str(pdf)).pages[:40])
+        except Exception as e:
+            log.warning(f"[Modèle] Lecture impossible de {Path(pdf).name} : {e}")
+            return None
+    txt = txt.replace("\u00ad", "")
+    found, seen = [], set()
+    for line in txt.splitlines():
+        s = re.sub(r"\s+", " ", line).strip().strip(".:")
+        s = re.sub(r"^\d+(\.\d+)*\.?\s+", "", s)
+        if not (3 <= len(s) <= 95):
+            continue
+        for key, pat in HEAD_PATTERNS:
+            if re.fullmatch(pat, s, re.I):
+                if key == "description":
+                    if not re.match(r"(?:emended )?description of", s, re.I) or len(s.split()) > 12:
+                        break
+                    if key in seen:
+                        break
+                elif key in seen:
+                    break
+                seen.add(key)
+                letters = [c for c in s if c.isalpha()]
+                up = s.isupper() or (len(letters) > 3 and sum(c.isupper() for c in letters) / len(letters) > 0.45)
+                found.append({"key": key, "text": s.upper() if up else s, "upper": up})
+                break
+    if len([f for f in found if f["key"] in ("introduction", "methods", "results", "results_discussion", "discussion",
+                                             "conclusion", "taxonomic_conclusions", "description")]) < 2:
+        log.warning(f"[Modèle] {Path(pdf).name} : trop peu de titres reconnus, structure du modèle IJSEM par défaut conservée")
+        return None
+    main = [f for f in found if f["key"] in ("introduction", "methods", "results", "results_discussion", "discussion")]
+    return {"file": Path(pdf).name, "headings": found, "upper": bool(main) and all(f["upper"] for f in main)}
+
+
+def _case_like(text, upper):
+    return text.upper() if upper else text
+
+
+def apply_model_structure(doc, ms, S, cfg):
+    """Renomme les titres du manuscrit comme dans l'article modèle (libellés et majuscules)."""
+    if not ms:
+        return []
+    H = {h["key"]: h for h in ms["headings"]}
+    ours = {"abstract": r"abstract", "introduction": r"introduction", "methods": r"materials and methods",
+            "results_discussion": r"results and discussion", "conclusion": r"conclusion", "taxonomic_conclusions": r"taxonomic conclusions",
+            "acknowledgements": r"acknowledgements", "ethics": r"ethical statement", "data": r"data availability",
+            "conflicts": r"conflict of interest|competing interests", "contributions": r"author contributions",
+            "funding": r"funding"}
+    done = []
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        if not txt or len(txt) > 120:
+            continue
+        is_head = p.style.name.startswith("Heading") or p.style.name in ("Bibliography",) or (p.runs and all(r.bold for r in p.runs if r.text.strip()))
+        if not is_head:
+            continue
+        new = None
+        for key, pat in ours.items():
+            if re.fullmatch(pat, txt, re.I):
+                if key == "results_discussion":
+                    m = H.get("results_discussion") or H.get("results")
+                    new = (m["text"] if m["key"] == "results_discussion" else _case_like("Results and discussion", m["upper"])) if m else None
+                elif key == "conclusion":
+                    m = H.get("conclusion") or H.get("taxonomic_conclusions")
+                    new = m["text"] if m else None
+                elif key in H:
+                    new = H[key]["text"]
+                break
+        if new is None and re.match(r"(?:emended )?description of", txt, re.I) and "description" in H:
+            new = txt.upper() if H["description"]["upper"] else txt
+        if new is None and ms["upper"] and p.style.name in (S("Heading 1"), "Heading 1") and txt != txt.upper():
+            new = txt.upper()
+        if new and new != txt:
+            for r in p.runs[1:]:
+                r.text = ""
+            if p.runs:
+                p.runs[0].text = new
+            done.append(f"{txt} -> {new}")
+    return done
 
 
 def step_article(ctx):
@@ -5367,6 +5489,24 @@ def step_article(ctx):
     P("Ethical statement", style="Normal", bold=True)
     P(V("eth", "No experiments involving humans or animals were carried out in this work.",
         "This work involved no human participants and no animal experimentation."), style="Footnotes")
+
+    # =========================================================== ARTICLE MODÈLE (structure)
+    mdir = Path(str(cfg.get("model_articles_dir", "modeles_articles") or "modeles_articles")).expanduser()
+    smodel = str(cfg.get("structure_model", "") or "").strip()
+    ms_note = "Structure: default IJSEM model (MS_H202)."
+    if smodel:
+        mp_ = mdir / smodel if not Path(smodel).is_absolute() else Path(smodel)
+        if mp_.exists():
+            MS = model_structure(mp_)
+            if MS:
+                chg = apply_model_structure(doc, MS, S, cfg)
+                ms_note = (f"Structure taken from the model article {MS['file']}: "
+                           + " | ".join(h["text"] for h in MS["headings"]) + "\nRenamed headings:\n  "
+                           + "\n  ".join(chg or ["(none)"]))
+                log.info(f"[Modèle] Titres de sections repris de {MS['file']} ({len(chg)} titre(s) adapté(s))")
+        else:
+            log.warning(f"[Modèle] Article modèle introuvable : {mp_}")
+    (ctx.p("article", "Model_structure.txt")).write_text(ms_note + "\n")
 
     # =========================================================== NUMÉROTATION (ordre de citation)
     NUMS = apply_numbering(doc)
