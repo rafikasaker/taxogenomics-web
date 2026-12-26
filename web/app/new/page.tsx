@@ -23,6 +23,9 @@ export default function NewAnalysis() {
   const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "" });
   const [nClosest, setNClosest] = useState(20);
   const [closestOnly, setClosestOnly] = useState(false);
+  const [userOnly, setUserOnly] = useState(false);
+  const [smash, setSmash] = useState(true);
+  const [osmo, setOsmo] = useState(true);
   const [synonyms, setSynonyms] = useState(false);
   const [pdf, setPdf] = useState(true);
   const [email, setEmail] = useState("");
@@ -48,19 +51,36 @@ export default function NewAnalysis() {
   }, [authors, affil, corr, corrName, authorsLoaded]);
   const [epithet, setEpithet] = useState("");
   const [decimals, setDecimals] = useState(0);
+  const [heatA, setHeatA] = useState("ANI");
+  const [heatB, setHeatB] = useState("AAI");
+  const [distM, setDistM] = useState<string[]>([]);
   const [coreTree, setCoreTree] = useState("sm");
+  const [t16App, setT16App] = useState("iqtree");
+  const [t16Model, setT16Model] = useState("auto");
+  const [t16Support, setT16Support] = useState("ufboot");
+  const [t16Nj, setT16Nj] = useState("kimura");
   const [coreApp, setCoreApp] = useState("fasttree");
   const [coreHmm, setCoreHmm] = useState("bac120");
   const [coreTrim, setCoreTrim] = useState("strict");
   const [chemoRows, setChemoRows] = useState<{ genus: string; n: string }[]>([{ genus: "", n: "" }]);
-  const chemoGenera = chemoRows.filter((r) => r.genus.trim())
+  const [chemoAuto, setChemoAuto] = useState(false);
+  const [chemoAutoN, setChemoAutoN] = useState("20");
+  const [refAnnots, setRefAnnots] = useState<{ species: string; file: File }[]>([]);
+  const [newRefSp, setNewRefSp] = useState("");
+  const manualGenera = chemoRows.filter((r) => r.genus.trim())
     .map((r) => `${r.genus.trim()}${/^\d+$/.test(r.n.trim()) && Number(r.n) > 0 ? ` (n=${Number(r.n)})` : ""}`).join(", ");
+  const chemoGenera = chemoAuto
+    ? `auto (n=${/^\d+$/.test(chemoAutoN) && Number(chemoAutoN) > 0 ? Number(chemoAutoN) : 20})${manualGenera ? ", " + manualGenera : ""}`
+    : manualGenera;
   const [aniTool, setAniTool] = useState("fastani");
   const [pocpN, setPocpN] = useState(5);
   const [studyType, setStudyType] = useState("auto");
   const [journal, setJournal] = useState("IJSEM");
   const [outgroupUrl, setOutgroupUrl] = useState("");
   const [asmSource, setAsmSource] = useState("genbank");
+  const [excludeList, setExcludeList] = useState("");
+  const [exclude16S, setExclude16S] = useState(true);
+  const [exclude16SMin, setExclude16SMin] = useState(98.65);
   const [extraUrls, setExtraUrls] = useState("");
   const [models, setModels] = useState<{ id: string; title: string; kind: string }[]>([]);
   const [modelIds, setModelIds] = useState<string[]>([]);
@@ -91,7 +111,11 @@ export default function NewAnalysis() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!parsed) return;
+    const ownCount = genomes.filter((g) => g.role === "strain").length + accStrains.length;
+    if (!parsed && (url.trim() || ownCount === 0)) {
+      setErr(url.trim() ? "Ce lien LPSN n'est pas reconnu." : "Indiquez un lien LPSN, ou ajoutez au moins un de vos génomes (le genre sera alors déduit automatiquement).");
+      return;
+    }
     if (journal === "OTHER" && !jName.trim()) {
       setErr("Indiquez le nom de la revue (choix « Autre revue »).");
       return;
@@ -101,6 +125,11 @@ export default function NewAnalysis() {
     try {
       const uploaded = [];
       if (genomes.filter((g) => g.role === "outgroup").length > 1) throw new Error("Un seul groupe externe (outgroup) possible.");
+      for (const ra of refAnnots) {
+        const ext = (ra.file.name.match(/\.(tsv|csv|txt|xlsx|xls|gff|gff3)$/i)?.[1] ?? "tsv").toLowerCase();
+        const up = await uploadFile(ra.file, "genome", () => {});
+        uploaded.push({ ...up, name: `REFANNOT__${ra.species.trim().replace(/[^A-Za-z0-9]+/g, "_")}.${ext}` });
+      }
       for (let i = 0; i < genomes.length; i++) {
         const g = genomes[i];
         const base = stem(g.file.name);
@@ -142,6 +171,8 @@ export default function NewAnalysis() {
           options: {
             n_closest: nClosest,
             user_genomes_closest_only: closestOnly,
+            user_genomes_only: userOnly,
+            antismash: smash, osmoadaptation: osmo,
             user_accessions: Object.fromEntries(genomes.filter((g) => g.role === "strain" && (g.acc16?.trim() || g.accG?.trim()))
               .map((g) => [`${stem(g.file.name)}.fasta`, { acc_16S: g.acc16?.trim() || "", assembly: g.accG?.trim() || "" }])),
             user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim() })),
@@ -154,10 +185,14 @@ export default function NewAnalysis() {
             corresponding_author: corrName || undefined,
             new_species_epithet: epithet || undefined,
             heatmap_decimals: decimals,
+            heatmap_pair: [heatA, heatB], distribution_metrics: distM,
             core_tree: coreTree, core_tree_app: coreApp, core_hmm: coreHmm, core_trim: coreTrim,
+            tree16_ml_app: t16App, tree16_ml_model: t16Model, tree16_support: t16Support, tree16_nj_model: t16Nj,
             chemotax_genera: chemoGenera || undefined,
             ani_tool: aniTool, pocp_n: pocpN,
             study_type: studyType, journal, outgroup: outgroupUrl.trim() || "auto", assembly_source: asmSource,
+            exclude_genomes: excludeList.split(/[\n;,]+/).map((s) => s.trim()).filter(Boolean),
+            exclude_16S_mismatch: exclude16S, exclude_16S_identity_min: exclude16SMin,
             model_ids: usedModels,
             structure_model_id: usedModels[0] || undefined,
             journal_custom: journal === "OTHER" ? { name: jName.trim(), cite: jCite, abstract_max: jAbs, keywords_max: jKw, url: jUrl.trim() } : undefined,
@@ -178,7 +213,7 @@ export default function NewAnalysis() {
     <form onSubmit={submit} className="mx-auto max-w-3xl space-y-6">
       <div>
         <h1 className="font-serif text-3xl font-semibold text-slate-900">Nouvelle analyse</h1>
-        <p className="mt-1 text-slate-500">Seul le lien LPSN est obligatoire. Le reste est facultatif.</p>
+        <p className="mt-1 text-slate-500">Indiquez un lien LPSN, ou seulement vos génomes : le genre est alors déduit automatiquement. Le reste est facultatif.</p>
       </div>
 
       <section className="card p-6">
@@ -186,10 +221,14 @@ export default function NewAnalysis() {
           <span className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-700 text-sm font-bold text-white">1</span>
           <h2 className="text-lg font-semibold">Le rang taxonomique à étudier</h2>
         </div>
-        <label className="label mt-5" htmlFor="url">Lien LPSN</label>
+        <label className="label mt-5" htmlFor="url">Lien LPSN <span className="font-normal text-slate-400">(facultatif si vous ajoutez vos génomes)</span></label>
         <input id="url" className="input font-mono" placeholder="https://lpsn.dsmz.de/genus/deinococcus"
           value={url} onChange={(e) => setUrl(e.target.value)} />
         {url && !parsed && <p className="mt-2 text-sm text-rose-600">Ce n&apos;est pas un lien LPSN de genre, famille ou espèce.</p>}
+        {!url.trim() && (
+          <p className="mt-2 text-sm text-slate-500">Sans lien, le genre est déduit de vos génomes : nom du fichier (ex. « Actinopolyspora_sp_H148.fasta »),
+            organisme NCBI des souches déposées, sinon comparaison de leur 16S aux souches types (BLAST). Le genre retenu est indiqué dans le journal.</p>
+        )}
         {parsed && (
           <div className="mt-3 rounded-xl bg-teal-50 px-4 py-3 text-sm text-teal-900 ring-1 ring-teal-200">
             <b>{parsed.rank}</b> <i>{parsed.name}</i> —{" "}
@@ -310,6 +349,20 @@ export default function NewAnalysis() {
               <option value="refseq">RefSeq (GCF_…) si disponible</option>
             </select>
           </div>
+          <div className="sm:col-span-2">
+            <label className="label">Génomes à écarter <span className="font-normal text-slate-400">(facultatif)</span></label>
+            <textarea className="input min-h-[60px]" placeholder={"Un par ligne : nom d'espèce ou numéro GCA, ex.\nStreptomonospora algeriensis\nGCA_042676715.1"}
+              value={excludeList} onChange={(e) => setExcludeList(e.target.value)} />
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-1" checked={exclude16S} onChange={(e) => setExclude16S(e.target.checked)} />
+              <span>Écarter automatiquement les génomes dont le 16S extrait ne correspond pas au 16S déposé de la souche type
+                (identité inférieure à{" "}
+                <input type="number" step="0.05" min="95" max="100" className="input inline w-24 px-2 py-0.5"
+                  value={exclude16SMin} onChange={(e) => setExclude16SMin(Number(e.target.value) || 98.65)} /> %).</span>
+            </label>
+            <p className="hint mt-1">Les espèces écartées restent dans les arbres 16S avec leur séquence déposée. Le manuscrit et un tableau
+              supplémentaire expliquent pourquoi chaque espèce manque (pas de génome dans NCBI, ou génome écarté).</p>
+          </div>
         </div>
       </section>
 
@@ -421,6 +474,13 @@ export default function NewAnalysis() {
             <span>Ne garder que les <b>{nClosest}</b> espèces les plus proches de mes génomes <span className="text-slate-400">(utile pour un grand genre)</span></span>
           </label>
         )}
+        {genomes.some((g) => g.role === "strain") && (
+          <label className="mt-2 flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={userOnly} onChange={(e) => setUserOnly(e.target.checked)} />
+            <span>Utiliser <b>seulement mes génomes</b> (et mon groupe externe) : les souches types du genre ne sont pas comparées
+              <span className="text-slate-400"> (le lien LPSN sert alors seulement au nom du genre et à la bibliographie)</span></span>
+          </label>
+        )}
       </section>
 
       <details className="card p-6 group">
@@ -476,6 +536,50 @@ export default function NewAnalysis() {
             </select>
           </div>
           <div>
+            <label className="label">Heatmap : paire d&apos;indices affichée</label>
+            <div className="grid grid-cols-2 gap-2">
+              {[{ v: heatA, set: setHeatA, t: "Triangle supérieur" }, { v: heatB, set: setHeatB, t: "Triangle inférieur" }].map((x) => (
+                <label key={x.t} className="text-xs text-slate-500">{x.t}
+                  <select className="input mt-1" value={x.v} onChange={(e) => x.set(e.target.value)}>
+                    <option value="ANI">ANI</option>
+                    <option value="AAI">AAI</option>
+                    <option value="cAAI">cAAI (AAI du protéome core)</option>
+                    <option value="POCP">POCPu</option>
+                  </select>
+                </label>
+              ))}
+            </div>
+            {heatA === heatB && <p className="mt-1 text-xs text-amber-700">Choisissez deux indices différents.</p>}
+          </div>
+          <div>
+            <label className="label">Distribution des fréquences (histogramme, méthode de Du et al. 2023)</label>
+            <div className="mt-1 flex flex-wrap gap-4 text-sm">
+              {["ANI", "AAI", "cAAI", "POCP"].map((m) => (
+                <label key={m} className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={distM.includes(m)}
+                    onChange={(e) => setDistM((all) => (e.target.checked ? [...all, m] : all.filter((x) => x !== m)))} />
+                  {m === "POCP" ? "POCPu" : m}
+                </label>
+              ))}
+            </div>
+            <p className="hint mt-1">Aucune case cochée = pas d&apos;histogramme. POCPu (heatmap ou histogramme) est alors calculé
+              entre toutes les paires de souches types, ce qui allonge l&apos;analyse.</p>
+          </div>
+          <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
+            <div className="mb-2 text-sm font-semibold">Analyses complémentaires</div>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={smash} onChange={(e) => setSmash(e.target.checked)} />
+              <span><b>antiSMASH</b> (gènes de métabolites secondaires) : génomes envoyés au serveur officiel, qui a toujours la
+                dernière version ; tableau comparatif et figure des régions par type, avec les clusters connus les plus proches (MIBiG).</span>
+            </label>
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={osmo} onChange={(e) => setOsmo(e.target.checked)} />
+              <span><b>Osmoadaptation</b> : présence et nombre de copies des gènes de l&apos;ectoïne, du tréhalose, de la glycine
+                bétaïne/proline et des transports K⁺/Na⁺ (Empadinhas &amp; Costa 2008), comparés entre vos souches ou la paire à reclasser
+                et les souches types les plus proches.</span>
+            </label>
+          </div>
+          <div>
             <label className="label">Calcul de l&apos;ANI</label>
             <select className="input" value={aniTool} onChange={(e) => setAniTool(e.target.value)}>
               <option value="fastani">FastANI (défaut, le plus cité)</option>
@@ -486,6 +590,43 @@ export default function NewAnalysis() {
             <label className="label">POCPu (rang du genre) : espèces voisines comparées</label>
             <input type="number" min={2} max={15} className="input" value={pocpN} onChange={(e) => setPocpN(Number(e.target.value) || 5)} />
             <p className="hint mt-1">Calculé pour vos souches contre les N souches types les plus proches, et entre ces souches types.</p>
+          </div>
+          <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
+            <div className="mb-2 text-sm font-semibold">Arbres du 16S (méthodes et modèles, comme EasyCGTree)</div>
+            <div className="grid gap-3 sm:grid-cols-4">
+              <label className="text-xs text-slate-600">Programme ML
+                <select className="input mt-1" value={t16App} onChange={(e) => setT16App(e.target.value)}>
+                  <option value="iqtree">IQ-TREE (défaut)</option>
+                  <option value="raxml">RAxML-NG</option>
+                  <option value="fasttree">FastTree (approché, rapide)</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Modèle ML
+                <select className="input mt-1" value={t16Model} onChange={(e) => setT16Model(e.target.value)}>
+                  <option value="auto">Automatique (ModelFinder, BIC)</option>
+                  <option value="GTR+F+I+G4">GTR+I+G</option>
+                  <option value="GTR+F+G4">GTR+G</option>
+                  <option value="TN93+F+G4">TN93+G (Tamura–Nei)</option>
+                  <option value="HKY+F+G4">HKY+G</option>
+                  <option value="K2P+G4">K2P+G (Kimura 2-paramètres)</option>
+                  <option value="JC">Jukes–Cantor</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Supports ML
+                <select className="input mt-1" value={t16Support} onChange={(e) => setT16Support(e.target.value)} disabled={t16App !== "iqtree"}>
+                  <option value="ufboot">UFBoot2 + SH-aLRT (défaut)</option>
+                  <option value="bootstrap">Bootstrap standard (plus long)</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Distance NJ
+                <select className="input mt-1" value={t16Nj} onChange={(e) => setT16Nj(e.target.value)}>
+                  <option value="kimura">Kimura 2-paramètres (défaut)</option>
+                  <option value="jc">Jukes–Cantor</option>
+                </select>
+              </label>
+            </div>
+            <p className="hint mt-2">RAxML-NG fait toujours un bootstrap standard ; FastTree donne des supports SH-like. L&apos;arbre de
+              parcimonie (MPBoot) ne dépend pas d&apos;un modèle. Les méthodes et légendes du manuscrit suivent ces choix.</p>
           </div>
           <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
             <div className="mb-2 text-sm font-semibold">Arbre du core génome (EasyCGTree)</div>
@@ -536,6 +677,39 @@ export default function NewAnalysis() {
               ))}
               <button type="button" className="text-sm font-medium text-teal-700 hover:underline" onClick={() => setChemoRows((l) => [...l, { genus: "", n: "" }])}>+ Ajouter un genre</button>
             </div>
+            <label className="mt-3 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={chemoAuto} onChange={(e) => setChemoAuto(e.target.checked)} />
+              <span>
+                <b>Détecter automatiquement les genres voisins les plus proches</b> (16S de votre souche comparée aux souches types, BLAST) :
+                les 4 genres les plus proches sont ajoutés, avec au plus{" "}
+                <input type="number" min={2} max={200} className="input inline-block w-20 py-1" value={chemoAutoN} onChange={(e) => setChemoAutoN(e.target.value)} disabled={!chemoAuto} />{" "}
+                espèces chacun. Les genres saisis ci-dessus s&apos;y ajoutent.
+              </span>
+            </label>
+            <div className="mt-4 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+              <div className="text-sm font-medium text-slate-700">Annotations de souches de référence absentes de BV-BRC</div>
+              <p className="hint mt-0.5">Pour une souche type dont le génome n&apos;est pas annoté dans BV-BRC : nom de l&apos;espèce + fichier d&apos;annotation
+                (export BV-BRC, RAST, Prokka ou Bakta : TSV, CSV ou Excel avec les numéros EC). Elle est ajoutée à son genre dans la chimiotaxonomie.</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input className="input min-w-56 flex-1" placeholder="Espèce, ex. Lentzea albida" value={newRefSp} onChange={(e) => setNewRefSp(e.target.value)} />
+                <label className={`btn-secondary cursor-pointer ${/^[A-Z][a-z]+ [a-z]/.test(newRefSp.trim()) ? "" : "pointer-events-none opacity-50"}`}>
+                  Choisir le fichier…
+                  <input type="file" className="hidden" accept=".tsv,.csv,.txt,.xlsx,.xls,.gff,.gff3"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) { setRefAnnots((l) => [...l, { species: newRefSp.trim(), file: f }]); setNewRefSp(""); } e.target.value = ""; }} />
+                </label>
+              </div>
+              {refAnnots.length > 0 && (
+                <ul className="mt-2 divide-y divide-slate-200 text-sm">
+                  {refAnnots.map((r, i) => (
+                    <li key={i} className="flex items-center gap-3 py-1.5">
+                      <i className="flex-1">{r.species}</i>
+                      <span className="text-xs text-slate-500">{r.file.name}</span>
+                      {!busy && <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setRefAnnots((l) => l.filter((_, j) => j !== i))}>✕</button>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <p className="hint mt-1">n = nombre maximal d&apos;espèces (souches types) du genre à inclure ; vide = toutes celles qui ont un génome annoté (40 au plus). Si le genre en a plus, on garde les génomes de meilleure qualité (CheckM). Vous pouvez aussi indiquer ici le genre de votre souche pour limiter son nombre d&apos;espèces.</p>
             <p className="hint mt-1">Le genre étudié est ajouté automatiquement. Pour vos souches, joignez leur annotation BV-BRC (bouton « + Annotation BV-BRC »). Laisser vide pour ne pas faire cette analyse.</p>
           </div>
@@ -545,7 +719,7 @@ export default function NewAnalysis() {
       {err && <p className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700 ring-1 ring-rose-200">{err}</p>}
       <div className="flex items-center justify-between gap-4">
         <p className="text-xs text-slate-500">Le calcul démarre en général dans les 10 à 20 minutes, puis dure de 30 min à quelques heures.</p>
-        <button className="btn-primary px-6 py-3 text-base" disabled={!parsed || busy}>
+        <button className="btn-primary px-6 py-3 text-base" disabled={busy || (!parsed && (url.trim() !== "" || genomes.filter((g) => g.role === "strain").length + accStrains.length === 0))}>
           {busy ? "Envoi en cours…" : "Lancer l'analyse"}
         </button>
       </div>
