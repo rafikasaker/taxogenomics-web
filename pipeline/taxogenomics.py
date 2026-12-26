@@ -312,14 +312,9 @@ def lpsn_species_record(ctx, slug):
         rec["publication_doi"] = d_.group(1) if d_ else ""
     if vp and not rec.get("publication_text"):
         rec["publication_text"] = clean_html(vp.group(1).split("<a ")[0])
-    return lpsn_record_row(rec, syn, notes, tygs.group(1) if tygs else "", f"{LPSN}/species/{slug}")
-
-
-def lpsn_record_row(rec, syn="", notes="", tygs_id="", url=""):
-    """Fiche LPSN (JSON de la page ou de l'API officielle) -> ligne de especes_LPSN.tsv."""
     acc16 = ""
     for mol in rec.get("molecules", []) or []:
-        if "16S" in str(mol.get("kind", "")):
+        if "16S" in mol.get("kind", ""):
             acc16 = mol.get("identifier", "")
             break
     return {
@@ -335,78 +330,9 @@ def lpsn_record_row(rec, syn="", notes="", tygs_id="", url=""):
         "nomenclatural_status": rec.get("nomenclatural_status", "") or "",
         "lpsn_synonyms": syn,
         "lpsn_notes": notes,
-        "tygs_homotypic_id": tygs_id,
-        "lpsn_url": url or rec.get("lpsn_address", ""),
+        "tygs_homotypic_id": tygs.group(1) if tygs else "",
+        "lpsn_url": f"{LPSN}/species/{slug}",
     }
-
-
-class LpsnApi:
-    """API officielle du LPSN (https://api.lpsn.dsmz.de) : compte gratuit obligatoire. Identifiants lus dans les
-    variables d'environnement LPSN_API_USER / LPSN_API_PASSWORD (secrets GitHub, jamais dans le code ni dans config.yaml
-    partagé). Sans identifiants, le pipeline lit les pages et fiches JSON du site LPSN comme avant."""
-    TOKEN_URL = "https://sso.dsmz.de/auth/realms/dsmz/protocol/openid-connect/token"
-    BASE = "https://api.lpsn.dsmz.de/"
-
-    def __init__(self, cfg):
-        self.user = os.environ.get("LPSN_API_USER") or cfg.get("lpsn_api_user") or ""
-        self.pw = os.environ.get("LPSN_API_PASSWORD") or cfg.get("lpsn_api_password") or ""
-        self.tok, self.exp, self.ok = None, 0, bool(self.user and self.pw)
-
-    def _token(self):
-        if self.tok and time.time() < self.exp - 60:
-            return self.tok
-        r = None
-        for realm in ("dsmz", "DSMZ"):  # le client officiel écrit « dsmz », le site de connexion « DSMZ »
-            r = requests.post(self.TOKEN_URL.replace("/realms/dsmz/", f"/realms/{realm}/"),
-                              data={"grant_type": "password", "client_id": "api.lpsn.public",
-                                    "username": self.user, "password": self.pw}, timeout=60)
-            if r.status_code != 404:
-                break
-        r.raise_for_status()
-        js = r.json()
-        self.tok, self.exp = js["access_token"], time.time() + int(js.get("expires_in", 300))
-        return self.tok
-
-    def get(self, path):
-        url = path if path.startswith("http") else self.BASE + path.lstrip("/")
-        for k in range(4):
-            r = requests.get(url, headers={"Accept": "application/json", "Authorization": f"Bearer {self._token()}"}, timeout=120)
-            if r.status_code == 401:
-                self.tok = None
-                continue
-            if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(5 * (k + 1))
-                continue
-            r.raise_for_status()
-            return r.json()
-        raise RuntimeError(f"API LPSN : pas de réponse ({url})")
-
-    def search_ids(self, **params):
-        q = "&".join(f"{k.replace('_', '-')}={v}" for k, v in params.items())
-        res, ids = self.get("advanced_search?" + q), []
-        while res:
-            ids += [str(i) for i in res.get("results", [])]
-            res = self.get(res["next"]) if res.get("next") else None
-        return ids
-
-    def fetch(self, ids):
-        out = []
-        for k in range(0, len(ids), 100):
-            res = self.get("fetch/" + ";".join(ids[k:k + 100])).get("results", [])
-            out += [x for x in (res.values() if isinstance(res, dict) else res) if isinstance(x, dict)]
-        return out
-
-    def genus_species(self, genus):
-        """Toutes les espèces du genre (noms corrects et synonymes) ; synonymes regroupés sous le nom correct."""
-        recs = self.fetch(self.search_ids(taxon_name=genus, category="species"))
-        recs = [r for r in recs if str(r.get("monomial", "")).lower() == genus.lower()]
-        by_id = {str(r.get("id")): r for r in recs}
-        syn = defaultdict(list)
-        for r in recs:
-            cid = str(r.get("lpsn_correct_name_id", r.get("id")))
-            if cid != str(r.get("id")):
-                syn[cid].append(f"{r.get('full_name', '')} {r.get('authority', '')}".strip())
-        return recs, by_id, syn
 
 
 def _lpsn_slug(u):
@@ -492,36 +418,7 @@ def step_lpsn(ctx):
     pd.DataFrame(ginfo).to_csv(ctx.p("infos", "genres_LPSN.tsv"), sep="\t", index=False)
 
     rows = []
-    api = LpsnApi(ctx.cfg)
-    api_done = set()
-    if api.ok:
-        focal_l = {f.lower() for f in focal}
-        for g in genus_pages:
-            try:
-                recs, by_id, syn = api.genus_species(g.capitalize())
-            except Exception as e:
-                log.warning(f"[LPSN] API indisponible pour {g.capitalize()} ({type(e).__name__}) : lecture du site à la place")
-                continue
-            n_ok = 0
-            for r in recs:
-                rid = str(r.get("id"))
-                correct = str(r.get("lpsn_correct_name_id", rid)) == rid
-                is_focal = str(r.get("full_name", "")).lower() in focal_l
-                if not correct and not is_focal and not ctx.cfg.get("include_lpsn_synonyms"):
-                    continue
-                if not r.get("validly_published") and not ctx.cfg.get("include_not_valid", False) and not is_focal:
-                    continue
-                if is_focal and not correct:
-                    log.info(f"[LPSN] {r.get('full_name')} : {r.get('lpsn_taxonomic_status', 'synonyme')} selon le LPSN, gardée car espèce focale")
-                row = lpsn_record_row(r, "; ".join(syn.get(rid, [])))
-                row["genus"] = g.capitalize()
-                rows.append(row)
-                n_ok += 1
-            api_done.add(g)
-            log.info(f"[LPSN] {g.capitalize()} : {len(recs)} noms d'espèces via l'API officielle, {n_ok} retenus")
     for g, pg in genus_pages.items():
-        if g in api_done:
-            continue
         children = [r for r in lpsn_child_table(pg) if r["kind"] == "species"]
         if not children:
             children = [{"slug": s, "taxonomic_status": "", "nomenclatural_status": ""} for s in lpsn_child_links(pg, "species")]
@@ -884,39 +781,12 @@ def user_accessions(ctx):
         if isinstance(v, dict):
             out[re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(fn)).name).lower()] = {"acc_16S": _acc_clean(v.get("acc_16S"), "16S"),
                                                "acc_genome": _acc_clean(v.get("assembly") or v.get("acc_genome"), "genome")}
-    resolved = {}
-    try:
-        rf = user_genome_dir(ctx) / ".accessions_resolues.json"
-        resolved = json.loads(rf.read_text()) if rf.exists() else {}
-    except Exception:
-        resolved = {}
     for st in ctx.cfg.get("user_accession_strains") or []:
         if isinstance(st, dict) and str(st.get("name", "")).strip():
             fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
-            ag = _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")
-            out[fn.lower()] = {"acc_16S": _acc_clean(st.get("acc_16S"), "16S"), "acc_genome": resolved.get(fn.lower(), ag)}
+            out[fn.lower()] = {"acc_16S": _acc_clean(st.get("acc_16S"), "16S"),
+                               "acc_genome": _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")}
     return out
-
-
-def assembly_in_source(ctx, acc, src):
-    """Numéro d'assemblage dans la base choisie : genbank -> GCA_, refseq -> GCF_ (assemblage apparié NCBI).
-    Si l'équivalent n'existe pas (pas de version RefSeq, par ex.), le numéro donné est gardé, avec un avertissement."""
-    want = "GCF_" if src == "refseq" else "GCA_"
-    if acc.startswith(want):
-        return acc
-    try:
-        hdr = {"api-key": ctx.api_key} if ctx.api_key else {}
-        js = http_get(ctx, f"{NCBI_DS}/genome/accession/{acc}/dataset_report", headers=hdr).json()
-        reps = js.get("reports") or []
-        pair = str((reps[0] if reps else {}).get("paired_accession", "") or "")
-    except Exception as e:
-        log.warning(f"[Mes génomes] {acc} : NCBI injoignable pour trouver l'équivalent {want} ({e})")
-        return acc
-    if pair.startswith(want):
-        return pair
-    log.warning(f"[Mes génomes] {acc} : pas d'équivalent {'RefSeq (GCF_)' if want == 'GCF_' else 'GenBank (GCA_)'} sur NCBI ; "
-                f"le numéro donné est utilisé")
-    return acc
 
 
 def fetch_user_accession_strains(ctx):
@@ -928,35 +798,14 @@ def fetch_user_accession_strains(ctx):
         if not (isinstance(st, dict) and str(st.get("name", "")).strip()):
             continue
         fn = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st["name"]).strip()).strip("_") + ".fasta"
-        acc = _acc_clean(st.get("assembly") or st.get("acc_genome"), "genome")
-        src = str(st.get("source") or ctx.cfg.get("assembly_source", "genbank")).lower()
-        if acc:
-            acc2 = assembly_in_source(ctx, acc, src)
-            if acc2 != acc:
-                log.info(f"[Mes génomes] {st['name']} : {acc} -> {acc2} ({'RefSeq' if src == 'refseq' else 'GenBank'})")
-                acc = acc2
-                st["_resolved"] = acc2
+        acc = meta.get(fn.lower(), {}).get("acc_genome")
         out = d / fn
-        try:
-            prev = json.loads((d / ".accessions_resolues.json").read_text()).get(fn.lower()) if (d / ".accessions_resolues.json").exists() else None
-        except Exception:
-            prev = None
-        if acc and prev and prev != acc and out.exists():
-            out.unlink()  # numéro ou base changés : nouveau téléchargement
         if acc and not (out.exists() and out.stat().st_size > 1000):
             log.info(f"[Mes génomes] {st['name']} : téléchargement du génome {acc} (NCBI)")
             if not download_assembly(ctx, acc, out):
                 log.warning(f"[Mes génomes] {acc} : génome introuvable sur NCBI — vérifiez le numéro")
         elif not acc:
             log.warning(f"[Mes génomes] {st['name']} : aucun numéro de génome (GCA_/GCF_) valide — souche ignorée")
-        if acc:
-            rf = d / ".accessions_resolues.json"
-            try:
-                cur = json.loads(rf.read_text()) if rf.exists() else {}
-            except Exception:
-                cur = {}
-            cur[fn.lower()] = acc
-            rf.write_text(json.dumps(cur, indent=1))
     for f in user_genome_files(ctx):
         if is_user_outgroup(f):
             continue
@@ -2876,15 +2725,13 @@ def read_tygs_tables(ctx, gt):
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = [" ".join(str(x) for x in c if "Unnamed" not in str(x)) for c in df.columns]
         cols = [str(c) for c in df.columns]
-        low = {c: c.lower().replace("_", " ") for c in cols}
-        is_d4 = lambda c: ("d4" in low[c] or "formula 2" in low[c] or "formula2" in low[c])
-        c_d4 = [c for c in cols if "ddh" in low[c] and is_d4(c) and not any(k in low[c] for k in ("c.i", " ci", "confidence"))]
-        c_ci = [c for c in cols if any(k in low[c] for k in ("c.i", "ci ", " ci", "confidence")) and is_d4(c)]
-        c_q = [c for c in cols if "query" in low[c]]
-        c_s = [c for c in cols if any(k in low[c] for k in ("subject", "reference", "type strain"))]
+        c_d4 = [c for c in cols if "dDDH" in c and "d4" in c]
+        c_ci = [c for c in cols if ("C.I." in c or "CI" in c) and "d4" in c]
+        c_q = [c for c in cols if "query" in c.lower()]
+        c_s = [c for c in cols if "subject" in c.lower() or "reference" in c.lower()]
         if not (c_d4 and c_q and c_s):
             continue
-        c_gc = [c for c in cols if "G+C" in c or "gc" in low[c].replace("+", "")]
+        c_gc = [c for c in cols if "G+C" in c]
         for _, r in df.iterrows():
             a, b = match_strain(r[c_q[0]], gt), match_strain(r[c_s[0]], gt)
             if not a or not b or a == b:
@@ -4116,7 +3963,7 @@ def methods_references(ctx, v, methods=None):
             ("Chemotaxonomy: pathways", "KEGG maps 00061, 01040, 00071, 00062, 00592, 00564, 00565, 00550, 00130", "online",
              "EC-number counts per pathway (strain × gene matrix)", "kegg", "chemotax"),
             ("Chemotaxonomy: PCA, distances, Ward", "NumPy / SciPy", f"{v.get('SciPy', '?')}",
-             f"presence/absence of enzymes found in 5–95% of reference strains, z-scores on reference strains; K = components ≥{100 * float(ctx.cfg.get('chemotax_variance', 0.8)):.0f}% variance; Ward linkage", "pca", "chemotax"),
+             f"z-scores on reference strains; K = components ≥{100 * float(ctx.cfg.get('chemotax_variance', 0.8)):.0f}% variance; Ward linkage", "pca", "chemotax"),
             ("Chemotaxonomy: PCoA", "SciPy", f"{v.get('SciPy', '?')}", "Bray–Curtis dissimilarities; negative eigenvalues discarded", "braycurtis", "chemotax"),
         ]
     out = []
@@ -6255,16 +6102,6 @@ def chemo_counts_export(path, ecmaps):
             if pid in CHEMO_PATHWAYS and ec:
                 cnt[f"{pid}|{str(ec).strip().rstrip('.')}"] += 1
         return cnt
-    ec_col = next((cols[k] for k in ("ec_number", "ec", "ec_numbers", "ec_no") if k in cols), None)
-    if ec_col:  # colonne EC sans préfixe (Prokka, Bakta, RAST)
-        rx0 = re.compile(r"(\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-))")
-        for v_ in df[ec_col]:
-            for ec in set(rx0.findall(str(v_))):
-                for pid, ecs in ecmaps.items():
-                    if ec in ecs:
-                        cnt[f"{pid}|{ec}"] += 1
-        if cnt:
-            return cnt
     rx = re.compile(r"EC[\s:]*(\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-))")
     for _, r in df.iterrows():
         for ec in set(rx.findall(" ".join(map(str, r.values)))):
@@ -6292,185 +6129,6 @@ def conf_ellipse(ax, pts, color):
     ax.add_patch(Ellipse(pts.mean(0), w, h, angle=ang, color=color, alpha=0.2, lw=0))
 
 
-# =====================================================================
-#  16S CONTRE LES SOUCHES TYPES (base NCBI 16S_ribosomal_RNA, BLAST local)
-# =====================================================================
-DB16S_URL = "https://ftp.ncbi.nlm.nih.gov/blast/db/16S_ribosomal_RNA.tar.gz"
-FASTA_RX = re.compile(r"\.(fasta|fa|fna|fas)(\.gz)?$", re.I)
-
-
-def db16s(cfg):
-    """Base BLAST des 16S de souches types (NCBI), téléchargée une fois dans le cache (≈ 75 Mo)."""
-    root = Path(cfg.get("cache_dir") or (Path.home() / ".cache" / "taxogenomics")).expanduser()
-    d = root / "16S_ribosomal_RNA"
-    db = d / "16S_ribosomal_RNA"
-    if not (d / "16S_ribosomal_RNA.nsq").exists() or time.time() - (d / "16S_ribosomal_RNA.nsq").stat().st_mtime > 60 * 86400:
-        import tarfile
-        d.mkdir(parents=True, exist_ok=True)
-        tgz = d / "16S.tar.gz"
-        with requests.get(DB16S_URL, stream=True, timeout=300, headers=UA) as r:
-            r.raise_for_status()
-            with open(tgz, "wb") as fh:
-                for ch in r.iter_content(1 << 20):
-                    fh.write(ch)
-        with tarfile.open(tgz) as tf:
-            tf.extractall(d)
-        tgz.unlink()
-    return db
-
-
-def genome_16S_seq(fasta):
-    """Copie 16S la plus longue d'un génome (barrnap, coordonnées GFF), ou None."""
-    if not which("barrnap"):
-        return None
-    with tempfile.TemporaryDirectory() as td:
-        src = Path(fasta)
-        if str(src).endswith(".gz"):
-            plain = Path(td) / "g.fasta"
-            plain.write_bytes(gzip.open(src).read())
-            src = plain
-        r = subprocess.run(["barrnap", "--kingdom", "bac", "--quiet", str(src)], capture_output=True, text=True, timeout=900)
-        best = None
-        for line in r.stdout.splitlines():
-            f = line.split("\t")
-            if len(f) >= 9 and "16S" in f[8]:
-                st, en = int(f[3]), int(f[4])
-                if best is None or en - st > best[2] - best[1]:
-                    best = (f[0], st, en, f[6])
-        if not best:
-            return None
-        for rec in SeqIO.parse(str(src), "fasta"):
-            if rec.id == best[0]:
-                sq = rec.seq[best[1] - 1:best[2]]
-                sq = str(sq.reverse_complement() if best[3] == "-" else sq)
-                return sq if len(sq) >= 1000 else None
-    return None
-
-
-def blast16s(cfg, seq, nmax=500):
-    """BLAST d'une séquence 16S contre les souches types : [(genre, espèce, identité %, longueur alignée)]."""
-    if not (seq and which("blastn")):
-        return []
-    db = db16s(cfg)
-    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as fh:
-        fh.write(">q\n" + seq + "\n")
-        q = fh.name
-    r = subprocess.run(["blastn", "-query", q, "-db", str(db), "-outfmt", "6 sacc stitle pident length bitscore",
-                        "-max_target_seqs", str(nmax), "-max_hsps", "1"], capture_output=True, text=True, timeout=600)
-    os.unlink(q)
-    hits = []
-    for line in r.stdout.splitlines():
-        acc, title, pid, ln, bit = line.split("\t")
-        w = title.replace("[", "").replace("]", "").split()
-        if len(w) < 2 or w[0].lower() in ("uncultured", "candidatus", "bacterium") or not w[0][:1].isupper():
-            continue
-        if int(ln) < 0.8 * len(seq):
-            continue
-        hits.append((w[0], " ".join(w[:2]), float(pid), int(ln), float(bit)))
-    hits.sort(key=lambda h: -h[4])
-    return [h[:4] for h in hits]
-
-
-def resolve_lpsn_auto(cfg):
-    """Pas de lien LPSN : genre déduit de vos génomes (nom du fichier, organisme NCBI des souches déposées, puis BLAST
-    de leur 16S contre les souches types). Renvoie le lien LPSN du genre."""
-    from collections import Counter
-    votes, why = Counter(), []
-    d = Path(cfg.get("user_genomes_dir", "mes_genomes")).expanduser()
-    for st in cfg.get("user_accession_strains") or []:
-        acc = re.sub(r"\s+", "", str((st or {}).get("assembly", ""))).upper()
-        g = None
-        if re.match(r"^GC[AF]_\d+", acc):
-            try:
-                js = requests.get(f"{NCBI_DS}/genome/accession/{acc}/dataset_report", headers=UA, timeout=60).json()
-                org = js["reports"][0]["organism"]["organism_name"]
-                g = org.replace("[", "").split()[0]
-                why.append(f"{acc} : organisme NCBI « {org} »")
-            except Exception:
-                pass
-        if not g and str((st or {}).get("name", "")).strip():
-            g = str(st["name"]).split()[0]
-        if g and g[0].isupper() and g.lower() not in ("unclassified", "bacterium"):
-            votes[g.capitalize()] += 1
-    files = [f for f in (sorted(d.iterdir()) if d.exists() else []) if f.is_file() and FASTA_RX.search(f.name)
-             and not f.name.upper().startswith("OUTGROUP_") and not re.search(r"_16S\.", f.name, re.I)]
-    for f in files:
-        tok = re.split(r"[_\s.\-]+", f.name)[0]
-        g = None
-        if re.match(r"^[A-Z][a-z]{3,}$", tok):
-            try:
-                r = requests.get(f"https://lpsn.dsmz.de/genus/{tok.lower()}", headers=UA, timeout=30)
-                if r.status_code == 200 and "genus" in r.text.lower():
-                    g = tok
-                    why.append(f"{f.name} : genre « {tok} » lu dans le nom du fichier (existe dans LPSN)")
-            except Exception:
-                pass
-        if not g:
-            seq = genome_16S_seq(f)
-            hits = blast16s(cfg, seq, 50) if seq else []
-            if hits:
-                g = hits[0][0]
-                why.append(f"{f.name} : 16S la plus proche = {hits[0][1]} ({hits[0][2]:.2f} %)")
-        if g:
-            votes[g] += 1
-    if not votes:
-        sys.exit("Aucun lien LPSN et genre impossible à déduire de vos génomes : indiquez un lien LPSN.")
-    genus = votes.most_common(1)[0][0]
-    url = f"https://lpsn.dsmz.de/genus/{genus.lower()}"
-    print(f"[LPSN] Aucun lien fourni : genre déduit de vos génomes = {genus} -> {url}")
-    for w in why:
-        print("   - " + w)
-    if len(votes) > 1:
-        print(f"   (vos génomes désignent plusieurs genres : {dict(votes)} ; le plus fréquent est retenu)")
-    root = Path(cfg.get("output_root", ".")).expanduser()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "RESOLVED_LPSN.txt").write_text(url + "\n")
-    return url
-
-
-def chemo_auto_genera(ctx, target, gt, n_genera=4):
-    """Genres voisins les plus proches pour la chimiotaxonomie : BLAST de la 16S de votre souche (sinon d'une souche type
-    du genre étudié) contre les 16S de souches types ; les genres sont classés par meilleure identité."""
-    rows = list(gt[gt.role == "user"].itertuples()) + list(gt[(gt.role == "ingroup") & (gt.get("focal", "") == "oui")].itertuples()) \
-        + list(gt[gt.role == "ingroup"].itertuples())
-    seq, src = None, ""
-    for r in rows:
-        try:
-            seq = genome_16S_seq(genome_file(ctx, r.id))
-        except Exception:
-            seq = None
-        if seq:
-            src = r.label if hasattr(r, "label") else r.species
-            break
-    if not seq:
-        log.warning("[Chimio] Détection automatique des genres voisins impossible (pas de 16S extraite)")
-        return []
-    best = {}
-    for g, sp_, pid, ln in blast16s(ctx.cfg, seq, 1000):
-        if g != target and g not in best:
-            best[g] = (pid, sp_)
-    out = sorted(best, key=lambda g: -best[g][0])[:n_genera]
-    log.info(f"[Chimio] Genres voisins détectés automatiquement (16S de {src}) : "
-             + ", ".join(f"{g} ({best[g][0]:.2f} % avec {best[g][1]})" for g in out))
-    pd.DataFrame([{"Genus": g, "Best 16S identity (%)": round(best[g][0], 2), "Closest type strain": best[g][1]}
-                  for g in sorted(best, key=lambda g: -best[g][0])[:15]]).to_csv(
-        ctx.d["chemo"] / "auto_neighbour_genera.tsv", sep="\t", index=False)
-    return out
-
-
-def chemo_ref_annotation_files(ctx):
-    """Annotations fournies pour des souches de référence absentes de BV-BRC : mes_genomes/REFANNOT__Genre_espece.<ext>."""
-    d = user_genome_dir(ctx)
-    out = []
-    for f in sorted(d.iterdir()) if d.exists() else []:
-        m = re.match(r"^REFANNOT__(.+?)\.(tsv|csv|txt|xlsx|xls|gff|gff3)$", f.name, re.I)
-        if f.is_file() and m:
-            name = re.sub(r"_+", " ", m.group(1)).strip()
-            if name.split():
-                out.append((name, name.split()[0].capitalize(), f))
-    return out
-
-
 def parse_chemo_genera(txt):
     """« Saccharopolyspora (n=20), Lentzea:24, Nocardiopsis » -> (["Saccharopolyspora", "Lentzea", "Nocardiopsis"],
     {"Saccharopolyspora": 20, "Lentzea": 24}). Sans nombre : toutes les souches types disponibles (plafond 40)."""
@@ -6494,19 +6152,9 @@ def parse_chemo_genera(txt):
 def step_chemotax(ctx):
     """Chimiotaxonomie in silico : profils de gènes (EC) des voies KEGG des acides gras, lipides polaires,
     peptidoglycane et quinones ; PCA, PCoA Bray–Curtis, distances aux centroïdes des genres, Ward, marqueurs."""
+    genera_cfg, limits = parse_chemo_genera(ctx.cfg.get("chemotax_genera", ""))
     gt = ctx.analysis_set()
     target = gt.loc[gt.role == "ingroup", "species"].iloc[0].split()[0] if (gt.role == "ingroup").any() else ctx.name
-    raw = str(ctx.cfg.get("chemotax_genera", "") or "").strip()
-    if raw.lower().startswith("auto"):
-        m_ = re.search(r"n\s*=?\s*(\d+)", raw)
-        n_auto = int(m_.group(1)) if m_ else int(ctx.cfg.get("chemotax_auto_n", 20))
-        extra, lim_extra = parse_chemo_genera(re.sub(r"^auto\s*(\(\s*n\s*=?\s*\d+\s*\))?\s*[,;]?", "", raw, flags=re.I))
-        auto = chemo_auto_genera(ctx, target, gt, int(ctx.cfg.get("chemotax_auto_genera", 4)))
-        genera_cfg = list(dict.fromkeys(auto + extra))
-        limits = {g: n_auto for g in auto}
-        limits.update(lim_extra)
-    else:
-        genera_cfg, limits = parse_chemo_genera(raw)
     if not genera_cfg:
         (ctx.d["chemo"] / "A_LIRE.txt").write_text(
             "Chimiotaxonomie in silico non lancée : indiquez les genres voisins à comparer\n"
@@ -6558,23 +6206,6 @@ def step_chemotax(ctx):
         report.append({"Strain": r["name"], "Genus": r["genus"], "Assembly": r["assembly"],
                        "Annotation": f"BV-BRC genome {r['bvbrc_id']}", "Status": "included"})
     genus_of = dict(zip(ref["name"], ref["genus"]))
-    # souches de référence absentes de BV-BRC : annotation fournie par l'utilisatrice (REFANNOT__Genre_espece.tsv)
-    for name, gname, f in chemo_ref_annotation_files(ctx):
-        c = chemo_counts_export(f, ecmaps)
-        if not c:
-            report.append({"Strain": name, "Genus": gname, "Assembly": "", "Annotation": f.name,
-                           "Status": "excluded: annotation file not readable / no EC numbers"})
-            continue
-        if gname not in genera:
-            genera.append(gname)
-            log.info(f"[Chimio] {gname} ajouté (annotation fournie pour {name})")
-        if name in counts:
-            log.info(f"[Chimio] {name} : annotation fournie utilisée à la place de celle de BV-BRC")
-        counts[name] = c
-        genus_of[name] = gname
-        report = [r_ for r_ in report if r_["Strain"] != name]
-        report.append({"Strain": name, "Genus": gname, "Assembly": "user-provided", "Annotation": f"user file ({f.name})",
-                       "Status": "included (annotation provided by user)"})
     # vos souches : export d'annotation BV-BRC déposé dans mes_genomes (<nom>_BVBRC.tsv/.csv/.xlsx)
     queries = []
     users = gt[gt.role == "user"]
@@ -6613,18 +6244,10 @@ def step_chemotax(ctx):
     ds.loc[ds["Pathway ID"].duplicated(), ["Pathway name", "Pathway ID"]] = ""
     ds.to_excel(ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", index=False)
     # ---- statistiques
-    X = M.T.astype(float)                       # souches x gènes (nombre de copies : sert à la PCoA de Bray–Curtis)
-    # PCA sur la présence/absence des enzymes, sans les enzymes quasi absentes (< 5 % des souches de référence)
-    # ni quasi universelles (> 95 %) : une enzyme présente chez une seule souche prenait, une fois standardisée,
-    # un poids énorme et faisait de cette souche un point isolé qui écrasait l'échelle de la figure.
-    XP = (X > 0).astype(float)
-    pmin, pmax = float(ctx.cfg.get("chemotax_min_prevalence", 0.05)), 1 - float(ctx.cfg.get("chemotax_min_prevalence", 0.05))
-    prev = XP.loc[refs_in].mean()
-    keep = (prev >= pmin) & (prev <= pmax) & (XP.loc[refs_in].std(ddof=0) > 0)
-    if keep.sum() < 5:  # trop peu d'enzymes variables : on garde toutes celles qui varient
-        keep = XP.loc[refs_in].std(ddof=0) > 0
-    R, Xk = XP.loc[refs_in, keep], XP.loc[:, keep]
-    n_pca_genes = int(keep.sum())
+    X = M.T.astype(float)                       # souches x gènes
+    R = X.loc[refs_in]
+    keep = R.std(ddof=0) > 0
+    R, Xk = R.loc[:, keep], X.loc[:, keep]
     mu, sd = R.mean(), R.std(ddof=0)
     Zr = ((R - mu) / sd).values
     U, Sv, Vt = np.linalg.svd(Zr - Zr.mean(0), full_matrices=False)
@@ -6651,7 +6274,7 @@ def step_chemotax(ctx):
     Pco = pd.DataFrame(pco[:, :2], index=X.index)
     pco_cent = {g: Pco.loc[v].values.mean(0) for g, v in gen_arr.items()}
     res = {"K": K, "cumK": float(cum[K - 1]), "pc1": float(var[0]), "pc2": float(var[1]),
-           "pco1": float(pco_var[0]), "pco2": float(pco_var[1]), "n_genes": int(len(keys)), "n_pca_genes": n_pca_genes, "n_ref": len(refs_in),
+           "pco1": float(pco_var[0]), "pco2": float(pco_var[1]), "n_genes": int(len(keys)), "n_ref": len(refs_in),
            "genera": {g: len(v) for g, v in gen_arr.items()}, "queries": {}}
     Kmax = min(len(var), K + 5)
     for q in queries:
@@ -7192,11 +6815,9 @@ def chemo_texts(ctx, res, tS1, queries, rb):
          f"01040, 00071, 00062 and 00592), polar lipids (00564 and 00565), peptidoglycan (00550) and respiratory quinones (00130) "
          f"{rb.cite('kegg')}, and were organised into a strain × gene matrix of {res['n_genes']} chemotaxonomic genes. Analyses were "
          f"run in Python {vers.get('Python', '?')} with NumPy {rb.cite('numpy')} and SciPy v{vers.get('SciPy', '?')} {rb.cite('scipy')}.",
-         f"For principal component analysis (PCA) {rb.cite('pca')}, genes were coded as present or absent, genes found in fewer "
-         f"than 5% or more than 95% of the reference strains were removed ({res.get('n_pca_genes', res['n_genes'])} genes kept), "
-         f"and the matrix was z-score standardised with reference-strain statistics only; "
-         f"{('strain ' + ql + ' was') if q0 else 'the query strains were'} projected into the reference space. PCA was run on "
-         f"the standardised reference matrix, and the number of components (K) "
+         f"Gene counts were z-score standardised with reference-strain statistics only, and "
+         f"{('strain ' + ql + ' was') if q0 else 'the query strains were'} projected into the reference space. Principal "
+         f"component analysis (PCA) {rb.cite('pca')} was run on the standardised reference matrix, and the number of components (K) "
          f"retained was the minimum explaining at least {pv:.0f}% of the cumulative variance. Euclidean distances to the genus "
          f"centroids were calculated in K-dimensional PCA space and for K = 2 to K + 5 components. Hierarchical clustering used "
          f"Ward's minimum variance method {rb.cite('ward1963', 'murtagh2014')} on the first K components.",
@@ -7234,7 +6855,7 @@ def chemo_texts(ctx, res, tS1, queries, rb):
     else:
         Rp.append(tbc("no annotation of the query strain was provided: add its BV-BRC annotation export"))
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
-         f"type strains of {len(res['genera'])} genera. (A) PCA ordination of the standardised presence/absence of chemotaxonomic genes; ellipses, "
+         f"type strains of {len(res['genera'])} genera. (A) PCA ordination of standardised chemotaxonomic gene counts; ellipses, "
          f"95% confidence ellipses per genus; PC1 and PC2 explain {100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of the "
          f"variance. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
          f"{100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the variance. (C) Euclidean distance to the genus centroids in "
@@ -8001,8 +7622,8 @@ def main():
         cfg["threads"] = a.threads
     if a.email:
         cfg["email"] = a.email
-    if not str(cfg.get("lpsn_url") or "").strip() or str(cfg.get("lpsn_url")).strip().lower() == "auto":
-        cfg["lpsn_url"] = resolve_lpsn_auto(cfg)
+    if not cfg.get("lpsn_url"):
+        sys.exit("Indiquez un lien LPSN (argument ou config.yaml)")
     ctx = Ctx(cfg)
     migrate_genome_names(ctx)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(asctime)s  %(message)s",
@@ -8042,8 +7663,7 @@ def main():
         sigf.write_text(sig)
     sigchf = ctx.p("infos", ".signature_chemotax")
     sigch = json.dumps([str(ctx.cfg.get("chemotax_genera", "")), str(ctx.cfg.get("chemotax_variance", 0.8)),
-                        sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)),
-                        sorted(f"{f.name}:{f.stat().st_size}" for _, _, f in chemo_ref_annotation_files(ctx)), user_signature(ctx)])
+                        sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)), user_signature(ctx)])
     if sigch != (sigchf.read_text() if sigchf.exists() else sigch) and ctx.is_done("chemotax"):
         log.info("[Chimio] Genres voisins ou annotations modifiés : chimiotaxonomie refaite")
         ctx.done_flag("chemotax").unlink(missing_ok=True)
