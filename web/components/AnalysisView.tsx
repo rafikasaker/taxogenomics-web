@@ -134,6 +134,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
     ["Alignement 16S — Dataset S2 (PDF)", "Alignement lisible des séquences utilisées pour les arbres 16S", pick("02_Sequences_16S_rRNA", /^Dataset_S2_16S_alignment\.pdf$/)],
     ["Alignement 16S (FASTA)", "Même alignement, à ouvrir dans MEGA / Jalview", pick("02_Sequences_16S_rRNA", /^Dataset_S2_16S_alignment\.fasta$/)],
     ["Origine des séquences 16S", "Sanger / GenBank / extraite du génome, pour chaque souche", pick("02_Sequences_16S_rRNA", /^16S_sequence_sources\.tsv$/)],
+    ["Vérification 16S déposé / génome (Table S1)", "Identité entre le 16S déposé et les copies du génome ; génomes écartés (explication dans l'onglet 16S et le Guide de lecture)", pick("02_Sequences_16S_rRNA", /^Table_S1_16S_deposit_vs_genome\.tsv$/)],
     ["Caractères des espèces (Excel)", "Extraits des descriptions originales — à vérifier", pick("03_Articles", /^Literature_traits\.xlsx$/)],
     ["Interprétation taxonomique (Excel)", "Verdict pour chaque paire / chaque souche", pick("07_Tableaux", /^Taxonomic_interpretation\.xlsx$/)],
     ["Rapport de cohérence (Word)", "Matrice des preuves, conflits et seuils", pick("10_Quality_and_Consistency", /^Consistency_report\.docx$/)],
@@ -380,6 +381,19 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
               <p className="text-sm text-slate-600">Séquence 16S utilisée pour chaque souche dans les arbres : Sanger (vos souches) en priorité,
                 puis séquence déposée dans GenBank ; à défaut, copie extraite du génome (signalée ci-dessous).</p>
               <Table rows={a.results.sources16S ?? []} />
+              {(expl["Table_S1_16S"] || pick("02_Sequences_16S_rRNA", /^Table_S1_16S_deposit_vs_genome\.tsv$/)) && (
+                <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
+                  <div>
+                    <div className="font-semibold text-slate-900">Vérification du 16S : séquence déposée contre génome (Table S1)</div>
+                    <div className="text-xs text-slate-500">Contrôle que chaque génome appartient bien à la souche annoncée ; les génomes discordants sont écartés.</div>
+                  </div>
+                  <div className="flex gap-2">
+                    {expl["Table_S1_16S"] && <ExplainButton label="Comprendre ce tableau" onClick={() => setOpen(expl["Table_S1_16S"])} />}
+                    {pick("02_Sequences_16S_rRNA", /^Table_S1_16S_deposit_vs_genome\.tsv$/) &&
+                      <a className="btn-ghost px-3 py-1.5 text-sm" href={fileUrl(pick("02_Sequences_16S_rRNA", /^Table_S1_16S_deposit_vs_genome\.tsv$/)!, true)}>⬇ Tableau</a>}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

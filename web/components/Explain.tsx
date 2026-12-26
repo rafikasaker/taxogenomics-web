@@ -11,12 +11,12 @@ const SECTIONS: [keyof Explanation, string, string][] = [
   ["check", "Points de vigilance", "bg-amber-50 ring-amber-200"],
 ];
 
-export function ExplainButton({ onClick }: { onClick: () => void }) {
+export function ExplainButton({ onClick, label = "Comprendre cette figure" }: { onClick: () => void; label?: string }) {
   return (
     <button type="button" onClick={onClick}
       className="inline-flex items-center gap-1.5 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 ring-1 ring-teal-200 hover:bg-teal-100">
       <span className="flex h-4 w-4 items-center justify-center rounded-full bg-teal-700 text-[10px] font-bold text-white">?</span>
-      Comprendre cette figure
+      {label}
     </button>
   );
 }
@@ -34,7 +34,7 @@ export default function ExplainModal({ e, onClose }: { e: Explanation | null; on
       <div className="w-full max-w-3xl rounded-2xl bg-white shadow-xl" onClick={(ev) => ev.stopPropagation()} role="dialog" aria-modal="true">
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-4">
           <div>
-            <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">Comprendre cette figure</div>
+            <div className="text-xs font-semibold uppercase tracking-wide text-teal-700">{/Table|tableau/i.test(e.title) ? "Comprendre ce tableau" : "Comprendre cette figure"}</div>
             <h2 className="mt-0.5 text-lg font-semibold text-slate-900">{e.title}</h2>
           </div>
           <button type="button" onClick={onClose} className="rounded-lg px-2 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Fermer">✕</button>
