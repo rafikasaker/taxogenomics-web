@@ -2082,8 +2082,7 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals
         sp_.set_linewidth(1.0)
     for k, i in enumerate(ids):  # étiquettes à droite, avec petit trait
         axh.plot([n, n + 0.06], [k + .5, k + .5], color="black", lw=0.8, clip_on=False)
-        draw_parts(axh, n + 0.1, k + .5, labels.get(i, i), fontsize=fs_lab, direction="right",
-                   weight="bold" if i in focal else "normal")
+        draw_parts(axh, n + 0.1, k + .5, labels.get(i, i), fontsize=fs_lab, direction="right", weight="normal")
     # barre de couleurs horizontale en bas
     cw = min(w_h * 0.6, 6.0)
     cax = fig.add_axes([(left + w_d / fig_w) + (w_h - cw) / 2 / fig_w, 0.45 / fig_h, cw / fig_w, 0.22 / fig_h])
@@ -2384,8 +2383,7 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
                     ax.text(x - maxd * 0.005, y - 0.12, show, fontsize=6, ha="right", va="bottom", color="#333333")
     for t in terms:
         lab = labels.get(t.name, t.name)
-        draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=8, direction="right",
-                   weight="bold" if t.name in highlight else "normal")
+        draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=8, direction="right", weight="normal")
     # barre d'échelle (pas pour un cladogramme)
     if not cladogram:
         sb = 10 ** math.floor(math.log10(maxd / 5)) if maxd > 0 else 0.01
@@ -5629,21 +5627,32 @@ def step_article(ctx):
     plan_rb2 = table_plan(ctx, D, rb=rb)
     if plan_rb2.get("t_phys_all"):
         hd, bd = plan_rb2["t_phys_all"]
-        stabs.append(("Table ⟦ST:physall⟧", "Physiological and biochemical characteristics of the strains compared, compiled from "
-                      "the original (and emended) species descriptions.", hd, bd,
+        stabs.append(("Table ⟦ST:physall⟧", "Physiological and biochemical characteristics of the strains compared. Data were "
+                      "compiled from the original (and, where available, emended) species descriptions cited for each type "
+                      "strain; traits were extracted from the description text (enzyme activities, acid production, substrate "
+                      "utilisation, hydrolysis, nitrate reduction, H2S and indole production, urease) and harmonised to a common "
+                      "notation.", hd, bd,
                       "+, positive; −, negative; w, weakly positive; v, variable; ND, no data. Values were text-mined from the "
                       "cited descriptions and must be checked against them before submission."))
     if CHT:
-        stabs.append(("Table ⟦ST:chemmark⟧", "Diagnostic chemotaxonomic marker enzymes: presence in the strain(s) studied and "
-                      "number of type strains per genus carrying each enzyme (provided as a separate Excel file).", None, None, ""))
-        stabs.append(("Table ⟦ST:chemdisc⟧", "Enzymes that best separate the genus studied from each compared genus (provided as "
-                      "a separate Excel file).", None, None, ""))
-    dcaps = [("Dataset ⟦DS:genomes⟧", "Genome accessions, assembly level, and quality metrics for all genomes used in this study."),
-             ("Dataset ⟦DS:aln16⟧", "Multiple sequence alignment of the 16S rRNA gene sequences used to build Fig. ⟦F:ml16⟧, "
-                                    "Fig. ⟦SF:nj16⟧, and Fig. ⟦SF:mp16⟧.")]
+        stabs.append(("Table ⟦ST:chemmark⟧", "Diagnostic chemotaxonomic marker enzymes of the menaquinone (classical pathway), "
+                      "polar lipid and fatty acid pathways. Enzymes were identified by their EC numbers in the BV-BRC (RASTtk) "
+                      "annotation of each genome; for the strain(s) studied, presence or absence is given, and for each reference "
+                      "genus, the number of type strains carrying the enzyme over the number of type strains analysed "
+                      "(provided as a separate Excel file).", None, None, ""))
+        stabs.append(("Table ⟦ST:chemdisc⟧", "Enzymes that best separate the genus studied from each compared genus, ranked by the "
+                      "difference in the proportion of type strains carrying each enzyme (EC numbers from the BV-BRC annotation of "
+                      "each genome; provided as a separate Excel file).", None, None, ""))
+    dcaps = [("Dataset ⟦DS:genomes⟧", "Genome assemblies used in this study: NCBI accession, strain, assembly level, number of "
+                                      "contigs, N50, genome size, G+C content, and completeness and contamination estimated with "
+                                      "CheckM (lineage-specific marker genes); type strains are marked with a superscript T."),
+             ("Dataset ⟦DS:aln16⟧", "Multiple sequence alignment (MUSCLE v5) of the 16S rRNA gene sequences used to infer the "
+                                    "maximum-likelihood (Fig. ⟦F:ml16⟧), neighbour-joining (Fig. ⟦SF:nj16⟧) and maximum-parsimony "
+                                    "(Fig. ⟦SF:mp16⟧) trees, in FASTA format.")]
     if CHT:
-        dcaps.append(("Dataset ⟦DS:chemmat⟧", "Chemotaxonomic gene matrix (EC number counts) of the strain(s) studied and of the "
-                                             "reference type strains."))
+        dcaps.append(("Dataset ⟦DS:chemmat⟧", "Chemotaxonomic gene matrix of the strain(s) studied and of the reference type strains: "
+                                             "number of copies of each enzyme (EC number) of the KEGG menaquinone, polar lipid, fatty "
+                                             "acid and peptidoglycan pathways found in the BV-BRC (RASTtk) annotation of each genome."))
     for lab, txt in scaps + [(l_, c_) for l_, c_, *_ in stabs] + dcaps:
         p = doc.add_paragraph(style=S("Normal"))
         add_rich(p, lab + " ", bold_all=True)
@@ -6451,7 +6460,6 @@ def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, querie
     for t, nm in zip(ax.get_xticklabels(), leaf_names):
         if nm in queries:
             t.set_color(col.get(target, "black"))
-            t.set_fontweight("bold")
             t.set_fontstyle("italic")
             t.set_fontsize(11)
         else:
@@ -6862,9 +6870,11 @@ def chemo_texts(ctx, res, tS1, queries, rb):
          f"K-dimensional PCA space (K = {res['K']}, {100 * res['cumK']:.1f}% of the variance); grey squares, mean within-genus "
          f"distances (± SD). (D) Euclidean distance across numbers of principal components; dashed line, K = {res['K']}. (E) Ward "
          f"hierarchical clustering on the first {res['K']} principal components; strain labels are coloured by genus.",
-         f"Diagnostic chemotaxonomic marker enzymes in {('strain ' + ql) if q0 else 'the query strain'} and the reference genera. "
-         f"Filled and open circles, gene present or absent; dot size and colour, percentage of type strains of each genus carrying "
-         f"the gene."]
+         f"Diagnostic chemotaxonomic marker enzymes of the classical menaquinone (MK) pathway, polar lipid and fatty acid "
+         f"biosynthesis in {('strain ' + ql) if q0 else 'the query strain'} and the type strains of the reference genera. Enzymes "
+         f"were detected by their EC numbers in the BV-BRC (RASTtk) annotation of each genome. For the strain studied, filled and "
+         f"open circles indicate presence or absence of the gene; for each genus, dot size and colour give the percentage of type "
+         f"strains carrying the gene (n, number of type strains analysed)."]
     return {"methods": M, "results": Rp, "legends": L}
 
 
