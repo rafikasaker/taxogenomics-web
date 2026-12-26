@@ -60,7 +60,8 @@ export type Analysis = {
 };
 
 export function parseLpsn(url: string) {
-  const m = url.trim().match(/lpsn\.dsmz\.de\/(genus|family|species|order|class)\/([a-z0-9-]+)/i);
+  // le lien entier doit être un lien LPSN (pas de texte collé avant/après, pas d'espace dans le nom)
+  const m = url.trim().match(/^(?:https?:\/\/)?(?:www\.)?lpsn\.dsmz\.de\/(genus|family|species|order|class)\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?(?:[?#].*)?$/i);
   if (!m) return null;
   const rank = { genus: "Genre", family: "Famille", species: "Espèce", order: "Ordre", class: "Classe" }[m[1].toLowerCase()]!;
   const name = m[2].replace(/-/g, " ");
