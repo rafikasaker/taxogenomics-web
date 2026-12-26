@@ -30,6 +30,22 @@ export default function NewAnalysis() {
   const [affil, setAffil] = useState("");
   const [corr, setCorr] = useState("");
   const [corrName, setCorrName] = useState("");
+  // auteurs, affiliations et auteur correspondant mémorisés dans ce navigateur d'une analyse à l'autre
+  const [authorsLoaded, setAuthorsLoaded] = useState(false);
+  useEffect(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("taxo_manuscript_people") || "{}");
+      if (v.authors) setAuthors(v.authors);
+      if (v.affil) setAffil(v.affil);
+      if (v.corr) setCorr(v.corr);
+      if (v.corrName) setCorrName(v.corrName);
+    } catch { /* stockage indisponible */ }
+    setAuthorsLoaded(true);
+  }, []);
+  useEffect(() => {
+    if (!authorsLoaded) return;
+    try { localStorage.setItem("taxo_manuscript_people", JSON.stringify({ authors, affil, corr, corrName })); } catch { /* ignore */ }
+  }, [authors, affil, corr, corrName, authorsLoaded]);
   const [epithet, setEpithet] = useState("");
   const [decimals, setDecimals] = useState(0);
   const [coreTree, setCoreTree] = useState("sm");
@@ -432,7 +448,7 @@ export default function NewAnalysis() {
             Télécharger les PDF des articles en accès libre
           </label>
           <div className="sm:col-span-2">
-            <label className="label">Auteurs du manuscrit</label>
+            <label className="label">Auteurs du manuscrit <span className="font-normal text-slate-400">(ces quatre champs sont gardés sur cet ordinateur pour les prochaines analyses)</span></label>
             <input className="input" placeholder="Nom A1, Nom B2, Nom C1,*" value={authors} onChange={(e) => setAuthors(e.target.value)} />
           </div>
           <div className="sm:col-span-2">
