@@ -118,9 +118,11 @@ class Ctx:
     def __init__(self, cfg):
         self.cfg = cfg
         self.url = cfg["lpsn_url"].strip().rstrip("/")
-        m = re.search(r"lpsn\.dsmz\.de/(genus|family|species|order|class)/([^/?#]+)", self.url)
+        m = re.match(r"^(?:https?://)?(?:www\.)?lpsn\.dsmz\.de/(genus|family|species|order|class)/([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/?(?:[?#].*)?$",
+                     self.url)
         if not m:
-            sys.exit(f"Lien LPSN non reconnu : {self.url}")
+            sys.exit(f"Lien LPSN non reconnu : « {self.url} ». Il faut un seul lien, sans texte ni espace autour, "
+                     f"par exemple https://lpsn.dsmz.de/genus/actinopolyspora")
         self.rank, self.slug = m.group(1), m.group(2)
         self.name = self.slug.replace("-", " ").capitalize()
         root = Path(cfg.get("output_root", ".")).expanduser().resolve()
@@ -151,7 +153,10 @@ class Ctx:
     # --- tables partagées ------------------------------------------------
     def species_table(self):
         f = self.p("infos", "especes_LPSN.tsv")
-        return pd.read_csv(f, sep="\t", dtype=str).fillna("") if f.exists() else pd.DataFrame()
+        try:
+            return pd.read_csv(f, sep="\t", dtype=str).fillna("") if f.exists() and f.stat().st_size > 1 else pd.DataFrame()
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
 
     def genome_table(self):
         f = self.p("infos", "genomes_selectionnes.tsv")
@@ -1079,7 +1084,8 @@ def user_signature(ctx):
 def step_genomes(ctx):
     sp = ctx.species_table()
     if sp.empty:
-        sys.exit("Lancez d'abord l'étape lpsn")
+        sys.exit(f"Aucune espèce trouvée sur la page LPSN {ctx.url} : vérifiez le lien (un seul lien, sans texte collé "
+                 f"avant ou après), par exemple https://lpsn.dsmz.de/genus/actinopolyspora")
     reports = []
     for g in sorted(set(sp["genus"])):
         log.info(f"[NCBI] Assemblages « type material » de {g}")
