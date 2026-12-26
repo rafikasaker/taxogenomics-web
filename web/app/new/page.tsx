@@ -19,8 +19,8 @@ export default function NewAnalysis() {
   const router = useRouter();
   const [url, setUrl] = useState("");
   const [genomes, setGenomes] = useState<G[]>([]);
-  const [accStrains, setAccStrains] = useState<{ name: string; accG: string; acc16: string }[]>([]);
-  const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "" });
+  const [accStrains, setAccStrains] = useState<{ name: string; accG: string; acc16: string; source: string }[]>([]);
+  const [newAcc, setNewAcc] = useState({ name: "", accG: "", acc16: "", source: "" });
   const [nClosest, setNClosest] = useState(20);
   const [closestOnly, setClosestOnly] = useState(false);
   const [userOnly, setUserOnly] = useState(false);
@@ -59,6 +59,13 @@ export default function NewAnalysis() {
   const [t16Model, setT16Model] = useState("auto");
   const [t16Support, setT16Support] = useState("ufboot");
   const [t16Nj, setT16Nj] = useState("kimura");
+  const [t16NjApp, setT16NjApp] = useState("rapidnj");
+  const [t16NjMethod, setT16NjMethod] = useState("nj");
+  const [t16MpApp, setT16MpApp] = useState("mpboot");
+  const [aaiTool, setAaiTool] = useState("fastaai");
+  const [caai, setCaai] = useState(true);
+  const [gtdbtk, setGtdbtk] = useState(true);
+  const [cazy, setCazy] = useState(true);
   const [coreApp, setCoreApp] = useState("fasttree");
   const [coreHmm, setCoreHmm] = useState("bac120");
   const [coreTrim, setCoreTrim] = useState("strict");
@@ -175,7 +182,7 @@ export default function NewAnalysis() {
             antismash: smash, osmoadaptation: osmo,
             user_accessions: Object.fromEntries(genomes.filter((g) => g.role === "strain" && (g.acc16?.trim() || g.accG?.trim()))
               .map((g) => [`${stem(g.file.name)}.fasta`, { acc_16S: g.acc16?.trim() || "", assembly: g.accG?.trim() || "" }])),
-            user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim() })),
+            user_accession_strains: accStrains.map((a) => ({ name: a.name.trim(), assembly: a.accG.trim(), acc_16S: a.acc16.trim(), source: a.source || asmSource })),
             include_lpsn_synonyms: synonyms,
             download_pdf: pdf,
             email: email || undefined,
@@ -188,6 +195,8 @@ export default function NewAnalysis() {
             heatmap_pair: [heatA, heatB], distribution_metrics: distM,
             core_tree: coreTree, core_tree_app: coreApp, core_hmm: coreHmm, core_trim: coreTrim,
             tree16_ml_app: t16App, tree16_ml_model: t16Model, tree16_support: t16Support, tree16_nj_model: t16Nj,
+            tree16_nj_app: t16NjApp, tree16_nj_method: t16NjMethod, tree16_mp_app: t16MpApp,
+            aai_tool: aaiTool, caai, gtdbtk, cazymes: cazy,
             chemotax_genera: chemoGenera || undefined,
             ani_tool: aniTool, pocp_n: pocpN,
             study_type: studyType, journal, outgroup: outgroupUrl.trim() || "auto", assembly_source: asmSource,
@@ -442,16 +451,21 @@ export default function NewAnalysis() {
         )}
         <div className="mt-5 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
           <div className="text-sm font-medium text-slate-700">Souche déjà déposée sur NCBI <span className="font-normal text-slate-400">(sans fichier)</span></div>
-          <p className="hint mt-0.5">Le génome est téléchargé depuis son numéro GCA_ ; la 16S déposée sert aux arbres 16S. Les numéros sont recopiés dans le manuscrit (Table 1, description, disponibilité des données).</p>
+          <p className="hint mt-0.5">Le génome est téléchargé depuis GenBank (GCA_) ou RefSeq (GCF_) selon votre choix : un numéro GCA_ est converti en son équivalent GCF_ (et inversement) quand il existe, et c&apos;est ce numéro qui est cité. La 16S déposée sert aux arbres 16S. Les numéros sont recopiés dans le manuscrit (Table 1, description, disponibilité des données).</p>
           <div className="mt-2 flex flex-wrap gap-2">
             <input className="input min-w-56 flex-1" placeholder="Nom, ex. Streptomonospora sp. ABC12" value={newAcc.name}
               onChange={(e) => setNewAcc({ ...newAcc, name: e.target.value })} />
-            <input className="input w-44" placeholder="N° génome (GCA_…)" value={newAcc.accG}
+            <input className="input w-44" placeholder="N° génome (GCA_ ou GCF_)" value={newAcc.accG}
               onChange={(e) => setNewAcc({ ...newAcc, accG: e.target.value })} />
+            <select className="input w-auto" value={newAcc.source || asmSource} title="Base dont le génome est téléchargé"
+              onChange={(e) => setNewAcc({ ...newAcc, source: e.target.value })}>
+              <option value="genbank">GenBank (GCA_)</option>
+              <option value="refseq">RefSeq (GCF_)</option>
+            </select>
             <input className="input w-40" placeholder="N° 16S (facultatif)" value={newAcc.acc16}
               onChange={(e) => setNewAcc({ ...newAcc, acc16: e.target.value })} />
             <button type="button" className="btn-secondary" disabled={busy || !newAcc.name.trim() || !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim())}
-              onClick={() => { setAccStrains((l) => [...l, newAcc]); setNewAcc({ name: "", accG: "", acc16: "" }); }}>Ajouter</button>
+              onClick={() => { setAccStrains((l) => [...l, { ...newAcc, source: newAcc.source || asmSource }]); setNewAcc({ name: "", accG: "", acc16: "", source: "" }); }}>Ajouter</button>
           </div>
           {newAcc.accG.trim() !== "" && !/^GC[AF]_\d{9}(\.\d+)?$/i.test(newAcc.accG.trim()) && (
             <p className="mt-1 text-xs text-rose-600">Format attendu : GCA_000000000.1 (ou GCF_…)</p>
@@ -461,7 +475,7 @@ export default function NewAnalysis() {
               {accStrains.map((a, i) => (
                 <li key={i} className="flex items-center gap-3 py-1.5">
                   <span className="flex-1">{a.name}</span>
-                  <span className="font-mono text-xs text-slate-500">{a.accG}{a.acc16 ? ` · 16S ${a.acc16}` : ""}</span>
+                  <span className="font-mono text-xs text-slate-500">{a.accG} · {a.source === "refseq" ? "RefSeq" : "GenBank"}{a.acc16 ? ` · 16S ${a.acc16}` : ""}</span>
                   {!busy && <button type="button" className="text-slate-400 hover:text-rose-600" onClick={() => setAccStrains((l) => l.filter((_, j) => j !== i))}>✕</button>}
                 </li>
               ))}
@@ -573,10 +587,31 @@ export default function NewAnalysis() {
                 dernière version ; tableau comparatif et figure des régions par type, avec les clusters connus les plus proches (MIBiG).</span>
             </label>
             <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={gtdbtk} onChange={(e) => setGtdbtk(e.target.checked)} />
+              <span><b>Arbre phylogénomique GTDB-Tk</b> (120 marqueurs bac120, alignement masqué GTDB, FastTree WAG+Gamma), en plus de
+                l&apos;arbre EasyCGTree.</span>
+            </label>
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={cazy} onChange={(e) => setCazy(e.target.checked)} />
+              <span><b>CAZymes</b> (run_dbcan, dbCAN) : enzymes actives sur les glucides (GH, GT, PL, CE, AA, CBM) de vos souches ou de la
+                paire à reclasser et des souches types les plus proches ; tableau et figure.</span>
+            </label>
+            <label className="mt-2 flex items-start gap-2 text-sm">
               <input type="checkbox" className="mt-0.5" checked={osmo} onChange={(e) => setOsmo(e.target.checked)} />
               <span><b>Osmoadaptation</b> : présence et nombre de copies des gènes de l&apos;ectoïne, du tréhalose, de la glycine
                 bétaïne/proline et des transports K⁺/Na⁺ (Empadinhas &amp; Costa 2008), comparés entre vos souches ou la paire à reclasser
                 et les souches types les plus proches.</span>
+            </label>
+          </div>
+          <div>
+            <label className="label">Calcul de l&apos;AAI</label>
+            <select className="input" value={aaiTool} onChange={(e) => setAaiTool(e.target.value)}>
+              <option value="fastaai">FastAAI, valeurs &gt; 90 % recalculées exactement (défaut, rapide)</option>
+              <option value="exact">AAI exacte pour toutes les paires (meilleurs hits réciproques, DIAMOND ; plus long)</option>
+            </select>
+            <label className="mt-2 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={caai} onChange={(e) => setCaai(e.target.checked)} />
+              <span>Calculer aussi le <b>core AAI (cAAI)</b> : AAI sur les protéines core de l&apos;arbre core génome, ajoutée au tableau ANI/AAI</span>
             </label>
           </div>
           <div>
@@ -618,15 +653,45 @@ export default function NewAnalysis() {
                   <option value="bootstrap">Bootstrap standard (plus long)</option>
                 </select>
               </label>
-              <label className="text-xs text-slate-600">Distance NJ
+              <div />
+            </div>
+            <div className="mt-3 text-xs font-semibold text-slate-700">Arbre de distances (NJ)</div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="text-xs text-slate-600">Programme
+                <select className="input mt-1" value={t16NjApp} onChange={(e) => setT16NjApp(e.target.value)}>
+                  <option value="rapidnj">RapidNJ (défaut)</option>
+                  <option value="fastme">FastME</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Algorithme
+                <select className="input mt-1" value={t16NjMethod} onChange={(e) => setT16NjMethod(e.target.value)}>
+                  <option value="nj">Neighbour-joining (défaut)</option>
+                  <option value="bionj">BIONJ (FastME)</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-600">Modèle de distance
                 <select className="input mt-1" value={t16Nj} onChange={(e) => setT16Nj(e.target.value)}>
                   <option value="kimura">Kimura 2-paramètres (défaut)</option>
                   <option value="jc">Jukes–Cantor</option>
+                  <option value="tn93">Tamura–Nei (FastME)</option>
+                  <option value="f84">F84 (FastME)</option>
+                  <option value="logdet">LogDet (FastME)</option>
+                  <option value="p">Distance p non corrigée (FastME)</option>
                 </select>
               </label>
             </div>
-            <p className="hint mt-2">RAxML-NG fait toujours un bootstrap standard ; FastTree donne des supports SH-like. L&apos;arbre de
-              parcimonie (MPBoot) ne dépend pas d&apos;un modèle. Les méthodes et légendes du manuscrit suivent ces choix.</p>
+            <div className="mt-3 text-xs font-semibold text-slate-700">Arbre de parcimonie (MP)</div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="text-xs text-slate-600">Programme
+                <select className="input mt-1" value={t16MpApp} onChange={(e) => setT16MpApp(e.target.value)}>
+                  <option value="mpboot">MPBoot (défaut, bootstrap rapide)</option>
+                  <option value="phylip">PHYLIP DNAPARS (bootstrap standard + consensus)</option>
+                </select>
+              </label>
+            </div>
+            <p className="hint mt-2">RAxML-NG fait toujours un bootstrap standard ; FastTree donne des supports SH-like. BIONJ et les modèles
+              Tamura–Nei, F84, LogDet et p passent par FastME. La parcimonie ne dépend pas d&apos;un modèle. Les méthodes et légendes du
+              manuscrit suivent ces choix.</p>
           </div>
           <div className="sm:col-span-2 rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
             <div className="mb-2 text-sm font-semibold">Arbre du core génome (EasyCGTree)</div>
