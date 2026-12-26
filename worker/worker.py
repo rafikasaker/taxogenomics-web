@@ -87,7 +87,7 @@ def claim():
 def write_config(job, workdir):
     o = job.get("options") or {}
     cfg = {
-        "lpsn_url": (job.get("lpsn_url") or "").strip() or "auto",
+        "lpsn_url": job["lpsn_url"],
         "email": o.get("email") or "taxogenomics.pipeline@gmail.com",
         "output_root": str(workdir),
         "threads": int(o.get("threads") or os.cpu_count() or 4),
@@ -133,76 +133,27 @@ def write_config(job, workdir):
     return f
 
 
-TYGS = "https://tygs.dsmz.de"
-GUID_RX = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
-
-
-class TygsNotReady(Exception):
-    pass
-
-
-def tygs_status(guid):
-    """API TYGS : la tâche est terminée quand finalization_date est renseigné."""
-    r = requests.get(f"{TYGS}/user_requests/show/status/{guid}", timeout=60, headers={"User-Agent": "taxogenomics"})
-    r.raise_for_status()
-    js = r.json()
-    js = js[0] if isinstance(js, list) and js else js
-    return js if isinstance(js, dict) else {}
-
-
 def fetch_tygs(job, base):
-    """Place les résultats TYGS dans 04_TYGS/resultats : fichier déposé, ou API TYGS à partir du lien (GUID)."""
+    """Place les résultats TYGS (lien ou fichier déposé) dans 04_TYGS/resultats."""
     dest = base / "04_TYGS" / "resultats"
     dest.mkdir(parents=True, exist_ok=True)
     if job.get("tygs_file"):
         name = Path(job["tygs_file"]).name
         (dest / name).write_bytes(storage_download(job["tygs_file"]))
     url = (job.get("tygs_url") or "").strip()
-    if not url:
-        return
-    m = GUID_RX.search(url)
-    if m:
-        guid = m.group(0).lower()
-        st = tygs_status(guid)
-        if not st.get("finalization_date"):
-            raise TygsNotReady(guid)
-        get = lambda path: requests.get(f"{TYGS}{path}{guid}", timeout=180, headers={"User-Agent": "taxogenomics"})
-        got = []
-        for path, name, kind in [("/user_results/show/digital_ddh_tsv/", "tygs_api_dDDH.tsv", "text"),
-                                 ("/user_results/show/digital_ddh_json/", "tygs_api_dDDH.json", "json"),
-                                 ("/user_results/show/strain_table_json/", "tygs_api_strains.json", "text"),
-                                 ("/user_results/show/identification_table/", "tygs_api_identification.txt", "text"),
-                                 ("/user_phylogenies/genome/newick_by_guid/", "tygs_api_genome_tree.nwk", "text"),
-                                 ("/user_phylogenies/16S/newick_by_guid/", "tygs_api_16S_tree.nwk16", "text"),
-                                 ("/user_results/show/bibtex/", "tygs_api_references.bib", "text")]:
+    if url:
+        r = requests.get(url, timeout=120, headers={"User-Agent": "Mozilla/5.0 taxogenomics"})
+        r.raise_for_status()
+        (dest / "tygs_resultats.html").write_bytes(r.content)
+        # tableaux et arbres téléchargeables liés depuis la page
+        for href in set(re.findall(r'href="([^"]+\.(?:csv|xlsx|tsv|nwk|newick|tree|txt))"', r.text, flags=re.I)):
+            u = requests.compat.urljoin(url, href)
             try:
-                r = get(path)
-                if not (r.ok and r.content.strip()):
-                    continue
-                if kind == "json":  # copie tabulaire du dDDH, lue par le pipeline comme les autres tableaux
-                    js = r.json()
-                    rows = js if isinstance(js, list) else js.get("data") or js.get("rows") or []
-                    if rows and isinstance(rows[0], dict):
-                        import pandas as pd
-                        pd.DataFrame(rows).to_csv(dest / "tygs_api_dDDH_from_json.tsv", sep="\t", index=False)
-                (dest / name).write_bytes(r.content)
-                got.append(name)
+                rr = requests.get(u, timeout=60)
+                if rr.ok and len(rr.content) < 20_000_000:
+                    (dest / Path(href).name).write_bytes(rr.content)
             except Exception:
                 pass
-        print(f"  TYGS (API) : {len(got)} fichier(s) récupéré(s)", flush=True)
-        return
-    # ancien lien sans identifiant : lecture de la page de résultats
-    r = requests.get(url, timeout=120, headers={"User-Agent": "Mozilla/5.0 taxogenomics"})
-    r.raise_for_status()
-    (dest / "tygs_resultats.html").write_bytes(r.content)
-    for href in set(re.findall(r'href="([^"]+\.(?:csv|xlsx|tsv|nwk|newick|tree|txt))"', r.text, flags=re.I)):
-        u = requests.compat.urljoin(url, href)
-        try:
-            rr = requests.get(u, timeout=60)
-            if rr.ok and len(rr.content) < 20_000_000:
-                (dest / Path(href).name).write_bytes(rr.content)
-        except Exception:
-            pass
 
 
 def clean_json(x):
@@ -386,21 +337,14 @@ def run_job(job):
     job["options"]["_model_dir"] = str(mdir)
     job["options"]["_structure_model"] = chosen or ""
     cfgf = write_config(job, work)
-    m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job.get("lpsn_url") or "")
-    base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_") if m_ else None  # sans lien : connu après le calcul
+    slug = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job["lpsn_url"]).group(1)
+    base = work / slug.replace("-", " ").capitalize().replace(" ", "_")
     steps = "all"
     if mode == "tygs":
         state = storage_download(f"results/{aid}/state.zip")
         base.mkdir(parents=True, exist_ok=True)
         zipfile.ZipFile(io.BytesIO(state)).extractall(base)
-        try:
-            fetch_tygs(job, base)
-        except TygsNotReady:
-            update(aid, status="waiting_tygs", step=None, heartbeat_at=now(), finished_at=now(),
-                   error="TYGS n'a pas encore terminé ce calcul. Le lien est enregistré : l'avancement est vérifié "
-                         "automatiquement toutes les heures et l'analyse reprendra seule dès que TYGS aura fini.")
-            print(f"Tâche {aid[:8]} : TYGS pas encore terminé, vérification automatique", flush=True)
-            return
+        fetch_tygs(job, base)
         steps = "tygs,coherence,figures,tables,article"
     cmd = [sys.executable, str(PIPE), "--config", str(cfgf), "--steps", steps]
     log_lines, done = [], list(job.get("steps_done") or []) if mode == "tygs" else []
@@ -442,18 +386,6 @@ def run_job(job):
     if state["step"] and rc == 0 and state["step"] not in done:
         done.append(state["step"])
     update(aid, log="\n".join(log_lines[-400:]), steps_done=done, step="upload")
-    if base is None:  # pas de lien LPSN : genre déduit des génomes par le pipeline
-        rf = work / "RESOLVED_LPSN.txt"
-        url = rf.read_text().strip() if rf.exists() else ""
-        m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", url)
-        if not m_:
-            update(aid, status="error", error="Genre impossible à déduire de vos génomes : indiquez un lien LPSN.")
-            return
-        base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_")
-        try:
-            update(aid, lpsn_url=url)  # les étapes suivantes (TYGS) repartent de ce lien
-        except Exception:
-            pass
     if not base.exists():
         update(aid, status="error", error="Le pipeline n'a produit aucun dossier de résultats (lien LPSN invalide ?)")
         return
