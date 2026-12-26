@@ -87,7 +87,7 @@ def claim():
 def write_config(job, workdir):
     o = job.get("options") or {}
     cfg = {
-        "lpsn_url": job["lpsn_url"],
+        "lpsn_url": (job.get("lpsn_url") or "").strip() or "auto",
         "email": o.get("email") or "taxogenomics.pipeline@gmail.com",
         "output_root": str(workdir),
         "threads": int(o.get("threads") or os.cpu_count() or 4),
@@ -96,6 +96,9 @@ def write_config(job, workdir):
         "include_lpsn_synonyms": bool(o.get("include_lpsn_synonyms", False)),
         "outgroup": o.get("outgroup") or "auto",
         "assembly_source": o.get("assembly_source") or "genbank",
+        "exclude_genomes": [x for x in (o.get("exclude_genomes") or []) if isinstance(x, str) and x.strip()],
+        "exclude_16S_mismatch": bool(o.get("exclude_16S_mismatch", True)),
+        "exclude_16S_identity_min": float(o.get("exclude_16S_identity_min") or 98.65),
         "study_type": o.get("study_type") or "auto",
         "journal": o.get("journal") or "IJSEM",
         "journal_custom": o.get("journal_custom") or None,
@@ -114,13 +117,22 @@ def write_config(job, workdir):
         "core_tree": o.get("core_tree") or "sm",
         "core_tree_app": o.get("core_tree_app") or "fasttree",
         "core_trim": o.get("core_trim") or "strict",
+        "tree16_ml_app": o.get("tree16_ml_app") or "iqtree",
+        "tree16_ml_model": o.get("tree16_ml_model") or "auto",
+        "tree16_support": o.get("tree16_support") or "ufboot",
+        "tree16_nj_model": o.get("tree16_nj_model") or "kimura",
         "heatmap_decimals": int(o.get("heatmap_decimals") or 0),
+        "heatmap_pair": [x for x in (o.get("heatmap_pair") or ["ANI", "AAI"]) if isinstance(x, str)][:2] or ["ANI", "AAI"],
+        "distribution_metrics": [x for x in (o.get("distribution_metrics") or []) if isinstance(x, str)],
         "chemotax_genera": o.get("chemotax_genera") or "",
         "ani_tool": o.get("ani_tool") or "fastani",
         "pocp_n": int(o.get("pocp_n") or 5),
         "chemotax_max_per_genus": int(o.get("chemotax_max_per_genus") or 40),
         "user_genomes_dir": str(workdir / "mes_genomes"),
         "user_genomes_closest_only": bool(o.get("user_genomes_closest_only", False)),
+        "user_genomes_only": bool(o.get("user_genomes_only", False)),
+        "antismash": bool(o.get("antismash", False)),
+        "osmoadaptation": bool(o.get("osmoadaptation", False)),
         "authors": o.get("authors") or "",
         "affiliations": [a for a in (o.get("affiliations") or "").splitlines() if a.strip()],
         "corresponding_author": o.get("corresponding_author") or "",
@@ -337,8 +349,8 @@ def run_job(job):
     job["options"]["_model_dir"] = str(mdir)
     job["options"]["_structure_model"] = chosen or ""
     cfgf = write_config(job, work)
-    slug = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job["lpsn_url"]).group(1)
-    base = work / slug.replace("-", " ").capitalize().replace(" ", "_")
+    m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job.get("lpsn_url") or "")
+    base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_") if m_ else None  # sans lien : connu après le calcul
     steps = "all"
     if mode == "tygs":
         state = storage_download(f"results/{aid}/state.zip")
@@ -386,6 +398,18 @@ def run_job(job):
     if state["step"] and rc == 0 and state["step"] not in done:
         done.append(state["step"])
     update(aid, log="\n".join(log_lines[-400:]), steps_done=done, step="upload")
+    if base is None:  # pas de lien LPSN : genre déduit des génomes par le pipeline
+        rf = work / "RESOLVED_LPSN.txt"
+        url = rf.read_text().strip() if rf.exists() else ""
+        m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", url)
+        if not m_:
+            update(aid, status="error", error="Genre impossible à déduire de vos génomes : indiquez un lien LPSN.")
+            return
+        base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_")
+        try:
+            update(aid, lpsn_url=url)  # les étapes suivantes (TYGS) repartent de ce lien
+        except Exception:
+            pass
     if not base.exists():
         update(aid, status="error", error="Le pipeline n'a produit aucun dossier de résultats (lien LPSN invalide ?)")
         return
