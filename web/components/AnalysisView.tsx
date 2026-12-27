@@ -6,6 +6,7 @@ import { STEPS, parseLpsn, type Analysis, type FileRef } from "@/lib/steps";
 import { uploadFile } from "@/lib/upload";
 import EvidencePanel, { QcSummary } from "@/components/Evidence";
 import ExplainModal, { ExplainButton, type Explanation } from "@/components/Explain";
+import PartialRerun from "@/components/PartialRerun";
 
 const fileUrl = (f: FileRef, dl = false) => `/api/file?path=${encodeURIComponent(f.path)}${dl ? "&dl=1" : ""}`;
 
@@ -203,6 +204,9 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
                 await action(`/api/analyses/${a.id}/retry`); window.location.reload();
               }}>↻ Relancer</button>
           )}
+          {!live && a.results && ["done", "waiting_tygs", "error"].includes(a.status) && (
+            <PartialRerun id={a.id} options={(a as any).options ?? {}} onDone={() => window.location.reload()} />
+          )}
           {!live && (
             <button className="btn-ghost text-rose-700" onClick={async () => {
               if (!confirm("Supprimer définitivement cette analyse et ses fichiers ?")) return;
@@ -231,7 +235,8 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
         </ol>
         {a.status === "queued" && <p className="mt-4 text-sm text-amber-800">⏳ En file d&apos;attente : le moteur de calcul vérifie toutes les 10 minutes et démarrera bientôt. Vous pouvez fermer cette page.</p>}
         {a.status === "running" && <p className="mt-4 text-sm text-sky-800">Calcul en cours… cette page se met à jour toute seule. Vous pouvez la fermer et revenir plus tard.</p>}
-        {a.status === "tygs_queued" && <p className="mt-4 text-sm text-amber-800">⏳ Intégration des résultats TYGS en attente de démarrage.</p>}
+        {a.status === "tygs_queued" && <p className="mt-4 text-sm text-amber-800">⏳ {((a as any).options?.rerun_steps?.length)
+          ? "Relance partielle en attente de démarrage." : "Intégration des résultats TYGS en attente de démarrage."}</p>}
         {a.status === "error" && <p className="mt-4 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800">{a.error ?? "Erreur."} Cliquez sur « Relancer » ; si l&apos;erreur se répète, envoyez le journal (onglet Journal).</p>}
       </div>
 
