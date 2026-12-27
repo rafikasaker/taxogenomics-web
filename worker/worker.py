@@ -317,6 +317,9 @@ def upload_results(aid, base):
     return files
 
 
+RERUN_STEPS = {"rrna16s", "ani", "pocp", "trees16s", "coretree", "gtdbtk", "chemotax", "antismash", "osmo", "cazy", "figures"}
+
+
 def run_job(job):
     aid = job["id"]
     mode = (job.get("options") or {}).get("mode", "full")
@@ -358,14 +361,21 @@ def run_job(job):
     cfgf = write_config(job, work)
     m_ = re.search(r"lpsn\.dsmz\.de/\w+/([^/?#]+)", job.get("lpsn_url") or "")
     base = work / m_.group(1).replace("-", " ").capitalize().replace(" ", "_") if m_ else None  # sans lien : connu après le calcul
-    steps = "all"
+    steps, force = "all", ""
+    rerun = [x for x in ((job.get("options") or {}).get("rerun_steps") or []) if x in RERUN_STEPS]
     if mode == "tygs":
         state = storage_download(f"results/{aid}/state.zip")
         base.mkdir(parents=True, exist_ok=True)
         zipfile.ZipFile(io.BytesIO(state)).extractall(base)
         fetch_tygs(job, base)
         steps = "tygs,coherence,figures,tables,article"
-    cmd = [sys.executable, str(PIPE), "--config", str(cfgf), "--steps", steps]
+        if rerun:  # relance partielle : seulement les analyses choisies, puis figures, tableaux et manuscrit
+            order = ["rrna16s", "ani", "pocp", "trees16s", "coretree", "gtdbtk", "chemotax", "antismash", "osmo", "cazy"]
+            chosen = [x for x in order if x in rerun]
+            steps = ",".join(chosen + ["tygs", "coherence", "figures", "tables", "article"])
+            force = ",".join(chosen)
+            print(f"  relance partielle : {', '.join(chosen) or 'figures et manuscrit'}", flush=True)
+    cmd = [sys.executable, str(PIPE), "--config", str(cfgf), "--steps", steps] + (["--force", force] if force else [])
     log_lines, done = [], list(job.get("steps_done") or []) if mode == "tygs" else []
     state = {"step": None, "dirty": True}
     proc = subprocess.Popen(cmd, cwd=str(work), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -428,8 +438,12 @@ def run_job(job):
     summary["files"] = files
     tygs_pending = not summary.get("tygs_ok")
     status = "error" if rc != 0 else ("waiting_tygs" if tygs_pending else "done")
+    extra = {}
+    if rerun:  # la relance partielle est faite : l'import TYGS suivant redeviendra normal
+        opts = {k: v for k, v in (job.get("options") or {}).items() if k not in ("rerun_steps", "mode") and not k.startswith("_")}
+        extra["options"] = opts
     update(aid, status=status, results=summary, finished_at=now(), step=None,
-           error=None if rc == 0 else "Une étape a échoué : voir le journal ci-dessous.")
+           error=None if rc == 0 else "Une étape a échoué : voir le journal ci-dessous.", **extra)
     print(f"Tâche {aid[:8]} terminée : {status}", flush=True)
 
 
