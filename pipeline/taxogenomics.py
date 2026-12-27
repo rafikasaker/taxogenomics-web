@@ -1081,6 +1081,33 @@ def user_signature(ctx):
     return ("v2|" + ";".join(f"{'OG:' if is_user_outgroup(f) else ''}{f.name}:{f.stat().st_size}" for f in fs)) if fs else ""
 
 
+GENOME_STEPS = {"qc", "rrna16s", "ani", "pocp", "coretree", "gtdbtk", "chemotax", "antismash", "osmo", "cazy"}
+
+
+def ensure_genomes(ctx):
+    """Relance partielle depuis une analyse sauvegardée : les génomes ne sont pas gardés dans la sauvegarde ;
+    ceux qui manquent sont retéléchargés (mêmes numéros d'assemblage), sans refaire le choix des génomes."""
+    gt = ctx.genome_table()
+    if gt.empty:
+        return
+    ex = excluded_load(ctx)
+    rows = pd.concat([gt, ex[~ex["id"].isin(gt["id"])]], ignore_index=True).fillna("") if len(ex) else gt
+    try:
+        add_user_genomes(ctx)
+    except Exception as e:
+        log.warning(f"[Génomes] vos génomes : {e}")
+    n = 0
+    for _, r in rows.iterrows():
+        if r.get("role") == "user" or not re.match(r"^GC[AF]_", str(r.get("assembly", ""))):
+            continue
+        f = genome_file(ctx, r["id"])
+        if not f.exists():
+            if download_assembly(ctx, r["assembly"], f):
+                n += 1
+    if n:
+        log.info(f"[Génomes] {n} génome(s) retéléchargé(s) pour la relance partielle")
+
+
 def step_genomes(ctx):
     sp = ctx.species_table()
     if sp.empty:
@@ -1322,6 +1349,78 @@ def muscle_pair_identity(ctx, a, b, wd):
     return 100.0 * (len(kept) - diff) / len(kept), len(kept), diff
 
 
+def reconstruct_16S(ctx, ref_seq, fragments, tag):
+    """Copies 16S fragmentées (assemblage coupé dans l'opéron ARNr, ex. ~500 pb chacune) : chaque fragment est placé
+    par BLASTn sur la séquence de référence (16S Sanger / déposée de la même souche) et les fragments sont assemblés
+    selon ces coordonnées en une séquence d'environ 1 500 pb. Les bases viennent toujours du génome ; la référence ne
+    sert qu'à les positionner. Les zones non couvertes restent en N et ne comptent pas dans l'identité.
+    Renvoie (séquence, couverture en pb, identité %, différences, nombre de fragments utilisés) ou None."""
+    frs = [f for f in fragments if len(f) >= 80]
+    if len(frs) < 1 or not which("blastn"):
+        return None
+    wd = Path(tempfile.mkdtemp(prefix="r16_", dir=str(ctx.p("rrna"))))
+    try:
+        (wd / "ref.fa").write_text(f">ref\n{str(ref_seq)}\n")
+        with open(wd / "frag.fa", "w") as fo:
+            for k, f in enumerate(frs):
+                fo.write(f">f{k}\n{str(f)}\n")
+        r = subprocess.run(["blastn", "-query", str(wd / "frag.fa"), "-subject", str(wd / "ref.fa"), "-outfmt",
+                            "6 qseqid qstart qend sstart send sstrand qseq sseq length", "-evalue", "1e-10", "-dust", "no"],
+                           capture_output=True, text=True)
+        hsps = {}
+        for line in r.stdout.splitlines():
+            q, qs, qe, ss, se, strand, qseq, sseq, ln = line.split("\t")
+            if q not in hsps or int(ln) > hsps[q][-1]:
+                hsps[q] = (int(ss), int(se), strand, qseq, sseq, int(ln))
+        if not hsps:
+            return None
+        L = len(ref_seq)
+        base = [None] * (L + 2)      # base du génome à chaque position de la référence
+        ins = defaultdict(str)       # insertions du génome après une position
+        used = 0
+        for q, (ss, se, strand, qseq, sseq, ln) in sorted(hsps.items(), key=lambda kv: -kv[1][-1]):
+            if strand == "minus":  # remettre dans le sens de la référence
+                comp = str.maketrans("ACGTNacgtn-", "TGCANtgcan-")
+                qseq, sseq = qseq.translate(comp)[::-1], sseq.translate(comp)[::-1]
+                ss, se = se, ss
+            pos, wrote = ss - 1, False
+            for a, b in zip(qseq, sseq):
+                if b == "-":
+                    if pos > 0 and base[pos - 1] is not None and not ins.get(pos - 1):
+                        ins[pos - 1] += a
+                    continue
+                if base[pos] is None:
+                    base[pos] = a
+                    wrote = True
+                pos += 1
+            used += 1 if wrote else 0
+        cov = [i for i in range(L) if base[i] is not None]
+        if not cov:
+            return None
+        lo, hi = cov[0], cov[-1]
+        seq, comp_, same = [], 0, 0
+        for i in range(lo, hi + 1):
+            b = base[i]
+            if b is None:
+                seq.append("N")
+                continue
+            if b != "-":
+                seq.append(b)
+            comp_ += 1
+            same += 1 if b.upper() == str(ref_seq[i]).upper() else 0
+            if ins.get(i):
+                seq.append(ins[i])
+                comp_ += len(ins[i])
+        diff = comp_ - same
+        idt = 100.0 * same / comp_ if comp_ else 0.0
+        rec = "".join(seq).replace("-", "")
+        out = ctx.p("rrna", "extraites_des_genomes", f"{tag}_16S_reconstructed.fasta")
+        out.write_text(f">{tag}_reconstructed fragments={used} coverage={len(cov)}\n{rec}\n")
+        return rec, len(cov), idt, diff, used
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
 def table_s1_16S(ctx, gt=None, excluded_ids=()):
     """Table S1 : 16S déposée (PCR, NCBI) contre chaque copie 16S extraite du génome (barrnap), alignement MUSCLE v5."""
     out = ctx.p("rrna", "Table_S1_16S_deposit_vs_genome.tsv")
@@ -1342,21 +1441,45 @@ def table_s1_16S(ctx, gt=None, excluded_ids=()):
         if not df_.exists() or not cf.exists():
             continue
         dep = next(SeqIO.parse(df_, "fasta")).seq
-        copies = [c.seq for c in SeqIO.parse(cf, "fasta")]
-        full = [c for c in copies if len(c) >= 300]
-        copies = full or copies   # fragments (< 300 pb, bord de contig) écartés ; les copies partielles restent comptées
-        if not copies:
+        allc = [c.seq for c in SeqIO.parse(cf, "fasta")]
+        copies = [c for c in allc if len(c) >= 300]   # fragments < 300 pb (bout de contig) jamais comparés seuls
+        lens_all = [len(c) for c in allc]
+        rec = None
+        # assemblage fragmenté : aucune copie quasi complète -> reconstruction à partir des fragments (D-64)
+        if allc and max(lens_all) < 1200 and str(ctx.cfg.get("reconstruct_16S", True)).lower() not in ("false", "0", "no"):
+            rec = reconstruct_16S(ctx, dep, allc, g["id"])
+            if rec and (rec[1] < 0.6 * len(dep) or rec[4] < 2):   # un seul fragment : comparaison directe, pas de reconstruction
+                rec = None
+        if not copies and not rec:
+            if allc:   # seulement des bouts de 16S (< 300 pb) dans l'assemblage : signalé, jamais comparé
+                rows.append({"Species": short_name(g["species"]), "Strain": strain_T(g.get("strain", "")),
+                             "Deposit accession": g.get("acc_16S", ""), "16S copies": len(allc),
+                             "Copy length (bp)": "; ".join(map(str, lens_all)), "Reconstructed 16S (bp)": "",
+                             "Best identity (%)": "", "Best differences (n)": "", "Worst identity (%)": "",
+                             "Worst differences (n)": "", "Aligned length (bp)": "",
+                             "Note": "only short 16S rRNA gene fragments in the assembly; not comparable",
+                             "role": g.get("role", ""), "Status": "excluded" if g["id"] in set(excluded_ids) else "kept",
+                             "id": g["id"]})
             continue
         res = [muscle_pair_identity(ctx, dep, c, wd) for c in copies]
-        bi = max(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
-        wi = min(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
         lens = [len(c) for c in copies]
+        if rec:
+            res_rec = (rec[2], rec[1], rec[3])
+            best, worst = res_rec, (min(res, key=lambda t: (t[0], -t[2])) if res else res_rec)
+            worst = worst if worst[0] < best[0] else best
+            note = f"reconstructed from {rec[4]} fragment{'s' if rec[4] > 1 else ''} ({rec[1]} bp covered)"
+        else:
+            bi = max(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
+            wi = min(range(len(res)), key=lambda k: (res[k][0], -res[k][2]))
+            best, worst, note = res[bi], res[wi], ""
         rows.append({"Species": short_name(g["species"]), "Strain": strain_T(g.get("strain", "")),
-                     "Deposit accession": g.get("acc_16S", ""), "16S copies": len(copies),
-                     "Copy length (bp)": f"{len(lens)} × ({lens[0]})" if len(set(lens)) == 1 and len(lens) > 1 else "; ".join(map(str, lens)),
-                     "Best identity (%)": f"{res[bi][0]:.2f}", "Best differences (n)": res[bi][2],
-                     "Worst identity (%)": f"{res[wi][0]:.2f}", "Worst differences (n)": res[wi][2],
-                     "Aligned length (bp)": res[bi][1], "role": g.get("role", ""),
+                     "Deposit accession": g.get("acc_16S", ""), "16S copies": len(allc),
+                     "Copy length (bp)": (f"{len(lens_all)} × ({lens_all[0]})" if len(set(lens_all)) == 1 and len(lens_all) > 1
+                                          else "; ".join(map(str, lens_all))),
+                     "Reconstructed 16S (bp)": f"{len(rec[0].replace('N', ''))}" if rec else "",
+                     "Best identity (%)": f"{best[0]:.2f}", "Best differences (n)": best[2],
+                     "Worst identity (%)": f"{worst[0]:.2f}", "Worst differences (n)": worst[2],
+                     "Aligned length (bp)": best[1], "Note": note, "role": g.get("role", ""),
                      "Status": "excluded" if g["id"] in set(excluded_ids) else "kept", "id": g["id"]})
     df = pd.DataFrame(rows)
     df.to_csv(out, sep="\t", index=False)
@@ -1379,8 +1502,8 @@ def apply_16S_exclusion(ctx):
         for _, r in S1.iterrows():
             if r["role"] != "ingroup":
                 continue
-            b = float(r["Best identity (%)"])
-            if b < thr:
+            b = pd.to_numeric(r["Best identity (%)"], errors="coerce")
+            if pd.notna(b) and b < thr:
                 row = cand[cand["id"] == r["id"]].iloc[0].to_dict()
                 row.pop("reason", None); row.pop("detail", None)
                 row.update({"reason": "16S rRNA gene of the assembly does not match the deposited sequence of the type strain",
@@ -1414,14 +1537,14 @@ def apply_16S_exclusion(ctx):
 def table_s1_note(ctx, df, G):
     if df.empty:
         return ""
-    best = df["Best identity (%)"].astype(float)
+    best = pd.to_numeric(df["Best identity (%)"], errors="coerce").dropna()
     v = tool_versions(ctx)
     return (f"Identity between the NCBI-deposited 16S rRNA gene sequence and every 16S rRNA gene copy recovered in silico from the "
             f"corresponding whole-genome assembly (barrnap v{v.get('barrnap', '?')}), each copy aligned against the deposit with "
             f"MUSCLE v{v.get('MUSCLE', '5')}. Best and worst identity are taken across all recovered copies, so a divergent or "
             f"contaminant copy cannot be masked by a clean best hit; differences (n) is the nucleotide mismatch count underlying the "
             f"adjacent identity value. Copy length is given as (copies × length) where every recovered copy shared the same length; "
-            f"lengths are listed individually where they differed. Best-copy identity for the {len(df)} taxa ranged "
+            f"lengths are listed individually where they differed. Best-copy identity for the {len(best)} taxa ranged "
             f"{best.min():.2f}–{best.max():.2f}% (median {best.median():.2f}%).")
 
 def long_deposit_to_16S(ctx, acc, rec):
@@ -3566,7 +3689,6 @@ METHOD_REFS = {
     "tamura1993": ("Tamura K, Nei M. Estimation of the number of nucleotide substitutions in the control region of mitochondrial DNA in humans and chimpanzees. Mol Biol Evol 1993;10:512–526.", "10.1093/oxfordjournals.molbev.a040023"),
     "felsenstein1984": ("Felsenstein J, Churchill GA. A hidden Markov model approach to variation among sites in rate of evolution. Mol Biol Evol 1996;13:93–104.", "10.1093/oxfordjournals.molbev.a025575"),
     "lockhart1994": ("Lockhart PJ, Steel MA, Hendy MD, Penny D. Recovering evolutionary trees under a more realistic model of sequence evolution. Mol Biol Evol 1994;11:605–612.", "10.1093/oxfordjournals.molbev.a040136"),
-    "phylip": ("Felsenstein J. PHYLIP (Phylogeny Inference Package) version 3.6. Seattle: Department of Genome Sciences, University of Washington; 2005.", "https://phylipweb.github.io/phylip/"),
     "gtdbtk2": ("Chaumeil PA, Mussig AJ, Hugenholtz P, Parks DH. GTDB-Tk v2: memory friendly classification with the genome taxonomy database. Bioinformatics 2022;38:5315–5316.", "10.1093/bioinformatics/btac672"),
     "gtdb2022": ("Parks DH, Chuvochina M, Rinke C, Mussig AJ, Chaumeil PA, et al. GTDB: an ongoing census of bacterial and archaeal diversity through a phylogenetically consistent, rank normalized and complete genome-based taxonomy. Nucleic Acids Res 2022;50:D785–D794.", "10.1093/nar/gkab776"),
     "dbcan3": ("Zheng J, Ge Q, Yan Y, Zhang X, Huang L, Yin Y. dbCAN3: automated carbohydrate-active enzyme and substrate annotation. Nucleic Acids Res 2023;51:W115–W121.", "10.1093/nar/gkad328"),
@@ -6348,6 +6470,7 @@ def step_article(ctx):
         S1 = pd.DataFrame()
     if len(S1):
         sub("Genome dataset and 16S rRNA gene sequence consistency")
+        S1 = S1[pd.to_numeric(S1["Best identity (%)"], errors="coerce").notna()]
         bi = S1["Best identity (%)"].astype(float)
         thr = float(cfg.get("s16_consistency_min", 99.0))
         low = S1[bi < thr]
@@ -6796,9 +6919,21 @@ def step_article(ctx):
     stabs = []
     if len(S1):
         s1rows = S1.sort_values("role", key=lambda c: c.map({"outgroup": 2}).fillna(0))
-        s1cols = ["Species", "Strain", "Deposit accession", "16S copies", "Copy length (bp)", "Best identity (%)",
-                  "Best differences (n)", "Worst identity (%)", "Worst differences (n)", "Aligned length (bp)"]
+        has_rec = "Reconstructed 16S (bp)" in S1.columns and S1["Reconstructed 16S (bp)"].fillna("").astype(str).str.len().gt(0).any()
+        s1cols = (["Species", "Strain", "Deposit accession", "16S copies", "Copy length (bp)"]
+                  + (["Reconstructed 16S (bp)"] if has_rec else [])
+                  + ["Best identity (%)", "Best differences (n)", "Worst identity (%)", "Worst differences (n)", "Aligned length (bp)"])
+        if has_rec:
+            S1["Reconstructed 16S (bp)"] = S1["Reconstructed 16S (bp)"].fillna("").astype(str).replace({"": "–", "nan": "–"})
+            s1rows = S1.sort_values("role", key=lambda c: c.map({"outgroup": 2}).fillna(0))
         note = table_s1_note(ctx, S1, G)
+        if has_rec:
+            recs = S1[S1["Reconstructed 16S (bp)"] != "–"]
+            note += (" For " + andjoin([f"*{r['Species']}*" for _, r in recs.iterrows()]) + ", whose assemblies contained only "
+                     "fragmented 16S rRNA gene copies (contig breaks within the rRNA operon), the fragments were placed on the "
+                     "deposited sequence by BLASTn and joined into a single reconstructed sequence; identity was computed on "
+                     "the reconstructed sequence over the positions covered by the genome fragments. Copies shorter than "
+                     "300 bp were not compared individually.")
         found = ctx.p("rrna", "16S_deposits_found_by_strain_code.tsv")
         if found.exists() and found.stat().st_size > 1:
             ff = pd.read_csv(found, sep="\t", dtype=str).fillna("")
@@ -9835,9 +9970,11 @@ def sanger_vs_genome_16S(ctx, i):
     if not f_s.exists() or not f_g.exists():
         return None
     s = next(SeqIO.parse(f_s, "fasta")).seq
-    cps = [c.seq for c in SeqIO.parse(f_g, "fasta") if len(c.seq) >= 1000]
+    allc = [c.seq for c in SeqIO.parse(f_g, "fasta")]
+    cps = [c for c in allc if len(c) >= 1000]
     if not cps:
-        return None
+        rec = reconstruct_16S(ctx, s, allc, i) if allc else None  # copies fragmentées -> reconstruction (D-64)
+        return rec[2] if rec and rec[1] >= 0.6 * len(s) else None
     return max(pair_identity(s, c)[0] for c in cps)
 
 
@@ -10205,6 +10342,10 @@ def main():
             if a.steps != "all":
                 steps = [x for x in STEPS if x in set(steps) | {"coretree"}]
     sigcf.write_text(sigc)
+    if a.steps != "all" and set(steps) & GENOME_STEPS and ctx.p("infos", "genomes_selectionnes.tsv").exists():
+        ensure_genomes(ctx)
+    if "antismash" in force and antismash_jobs_file(ctx).exists():
+        antismash_jobs_file(ctx).unlink()  # relance demandée : nouvelles soumissions au serveur antiSMASH
     sigaf = ctx.p("infos", ".signature_aai")
     siga = str(ctx.cfg.get("aai_tool", "fastaai") or "fastaai").lower()
     if sigaf.exists() and siga != sigaf.read_text() and ctx.is_done("ani"):
