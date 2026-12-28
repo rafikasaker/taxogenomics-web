@@ -2,7 +2,7 @@
 // Téléchargement des génomes de l'analyse directement depuis NCBI (ils ne sont pas stockés sur le site), par lots de 20
 // (limite TYGS). Les FASTA sont renommés dans le navigateur : « Genre espèce SOUCHET (GCA_xxx).fasta ».
 import { useState } from "react";
-import { unzipSync, zipSync } from "fflate";
+import { unzipSync, Zip, ZipPassThrough } from "fflate";
 
 type G = Record<string, string>;
 type Item = { acc: string; name: string };
@@ -36,8 +36,8 @@ export function ncbiZip(accs: string[], name: string) {
   return `https://api.ncbi.nlm.nih.gov/datasets/v2/genome/accession/${accs.join(",")}/download?include_annotation_type=GENOME_FASTA&filename=${encodeURIComponent(name)}.zip`;
 }
 
-function save(data: Uint8Array, name: string, type: string) {
-  const url = URL.createObjectURL(new Blob([data as BlobPart], { type }));
+function save(parts: Uint8Array[], name: string, type: string) {
+  const url = URL.createObjectURL(new Blob(parts as BlobPart[], { type }));
   const a = document.createElement("a");
   a.href = url;
   a.download = name;
@@ -54,29 +54,49 @@ export default function GenomeDownloads({ genomes, compact = false }: { genomes?
   if (!lots.length) return null;
   const n = lots.reduce((s, l) => s + l.length, 0);
 
+  // Un génome à la fois (petites archives NCBI), écrit au fur et à mesure dans un .zip sans compression :
+  // jamais tout le lot en mémoire d'un bloc (un lot de 20 génomes dépassait la mémoire du navigateur).
   async function download(k: number) {
-    setBusy(k); setMsg("Téléchargement depuis NCBI…");
+    setBusy(k);
+    const lot = lots[k];
+    const chunks: Uint8Array[] = [];
+    const missing: string[] = [];
+    let single: [string, Uint8Array] | null = null;
+    let zipErr: Error | null = null;
+    const zip = new Zip((err, data) => { if (err) zipErr = err; else chunks.push(data); });
     try {
-      const lot = lots[k];
-      const r = await fetch(ncbiZip(lot.map((x) => x.acc), `genomes_lot_${k + 1}`));
-      if (!r.ok) throw new Error(`NCBI a répondu ${r.status}`);
-      const files = unzipSync(new Uint8Array(await r.arrayBuffer()));
-      setMsg("Renommage des fichiers…");
-      const out: Record<string, Uint8Array> = {};
-      const missing: string[] = [];
-      for (const it of lot) {
-        const path = Object.keys(files).find((p) => p.includes(`/${it.acc}/`) && /\.(fna|fa|fasta)$/i.test(p));
-        if (path) out[it.name] = files[path];
-        else missing.push(it.acc);
+      for (let i = 0; i < lot.length; i++) {
+        const it = lot[i];
+        setMsg(`Génome ${i + 1}/${lot.length} : ${it.name}`);
+        let fna: Uint8Array | null = null;
+        for (let essai = 0; essai < 2 && !fna; essai++) {
+          try {
+            const r = await fetch(ncbiZip([it.acc], it.acc));
+            if (!r.ok) throw new Error(String(r.status));
+            const files = unzipSync(new Uint8Array(await r.arrayBuffer()), {
+              filter: (f) => /\.(fna|fa|fasta)$/i.test(f.name),
+            });
+            const path = Object.keys(files)[0];
+            fna = path ? files[path] : null;
+          } catch {
+            await new Promise((res) => setTimeout(res, 1500));
+          }
+        }
+        if (!fna) { missing.push(it.acc); continue; }
+        if (lot.length === 1) { single = [it.name, fna]; break; }
+        const f = new ZipPassThrough(it.name);
+        zip.add(f);
+        f.push(fna, true);
       }
-      if (!Object.keys(out).length) throw new Error("aucun FASTA dans la réponse de NCBI");
-      if (lot.length === 1 || Object.keys(out).length === 1) {
-        const [nm, data] = Object.entries(out)[0];
-        save(data, nm, "text/plain");
+      if (single) {
+        save([single[1]], single[0], "text/plain");
       } else {
-        save(zipSync(out, { level: 1 }), `Genomes_FASTA_lot_${k + 1}.zip`, "application/zip");
+        zip.end();
+        if (zipErr) throw zipErr;
+        if (missing.length === lot.length) throw new Error("aucun génome reçu de NCBI");
+        save(chunks, `Genomes_FASTA_lot_${k + 1}.zip`, "application/zip");
       }
-      setMsg(missing.length ? `Absents chez NCBI : ${missing.join(", ")}` : "");
+      setMsg(missing.length ? `Non reçus de NCBI : ${missing.join(", ")} (réessayez ou utilisez le lien brut)` : "");
     } catch (e: any) {
       setMsg(`Échec (${e.message}) : utilisez le lien NCBI brut.`);
     } finally {
