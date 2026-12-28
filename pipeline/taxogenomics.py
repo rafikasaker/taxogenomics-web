@@ -8107,6 +8107,8 @@ def step_chemotax(ctx):
     mu, sd = R.mean(), R.std(ddof=0)
     Zr = ((R - mu) / sd).values
     U, Sv, Vt = np.linalg.svd(Zr - Zr.mean(0), full_matrices=False)
+    # orientation des axes identique à scikit-learn (svd_flip), comme la méthode du labo : mêmes signes de PC1/PC2
+    Vt = Vt * np.sign(Vt[np.arange(len(Vt)), np.abs(Vt).argmax(1)])[:, None]
     var = Sv ** 2 / (Sv ** 2).sum()
     cum = np.cumsum(var)
     K = int(np.searchsorted(cum, float(ctx.cfg.get("chemotax_variance", 0.80))) + 1)
@@ -8303,8 +8305,6 @@ def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, querie
                 ax.annotate(f"D = {dd:.2f}", qp, xytext=(-18, -38), textcoords="offset points", fontsize=12, fontweight="bold",
                             ha="center", bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#595959", lw=1.2), zorder=7,
                             arrowprops=dict(arrowstyle="-", color="#595959", lw=0.8))
-        if k == 0:   # PCA : échelle resserrée sur le nuage (D-68) ; points extrêmes ramenés au bord en triangles
-            _robust_limits(ax, P, gen_arr, col, [P.loc[q].values[:2] for q in queries] + ([np.asarray(cc[target])[:2]] if target in cc else []))
         ax.legend(fontsize=9, loc="upper left", frameon=True, framealpha=0.9, markerscale=0.8, handletextpad=0.4, borderpad=0.4)
         ax.set_title(title, fontsize=14, fontweight="bold", loc="left")
         ax.set_xlabel(xl, fontsize=11)
@@ -8843,7 +8843,7 @@ def chemo_texts(ctx, res, tS1, queries, rb):
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
          f"type strains of {len(res['genera'])} genera. (A) PCA ordination of standardised chemotaxonomic gene counts; ellipses, "
          f"95% confidence ellipses per genus; PC1 and PC2 explain {100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of the "
-         f"variance; the axes are scaled to the bulk of the strains, and strains beyond them are shown as triangles at the edge. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
+         f"variance. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
          f"{100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the variance. (C) Euclidean distance to the genus centroids in "
          f"K-dimensional PCA space (K = {res['K']}, {100 * res['cumK']:.1f}% of the variance); grey squares, mean within-genus "
          f"distances (± SD). (D) Euclidean distance across numbers of principal components; dashed line, K = {res['K']}. (E) Ward "
