@@ -259,11 +259,54 @@ def summarise(base):
     return clean_json(out)
 
 
+# fichiers intermédiaires lourds jamais archivés (copies des génomes, sorties brutes) : l'état doit rester < 50 Mo,
+# limite d'un fichier sur le stockage Supabase (sinon l'envoi est refusé et la relance partielle devient impossible)
+HEAVY = ("01_Genomes/", "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte", "10_Quality_and_Consistency/proteins",
+         "10_Quality_and_Consistency/pocp/", "10_Quality_and_Consistency/markers", "12_Osmoadaptation/hmm/",
+         "13_GTDB-Tk/genomes/", "13_GTDB-Tk/identify/", "13_GTDB-Tk/align/", "13_GTDB-Tk/infer/intermediate_results")
+MAX_OBJ = 48_000_000
+
+
+def heavy(rel):
+    if rel.startswith(HEAVY):
+        return True
+    parts = rel.split("/")   # CAZymes : on garde seulement overview.tsv de chaque génome
+    return parts[0] == "14_CAZymes" and len(parts) > 2 and parts[-1] != "overview.tsv"
+
+
+def zip_dir(base, rels_skip=(), arc_prefix="", limit=MAX_OBJ):
+    """Archive du dossier (sans les intermédiaires lourds) ; au-delà de la limite, les plus gros fichiers non essentiels
+    sont retirés un par un (journalisé)."""
+    items = []
+    for p in base.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(base).as_posix()
+        if heavy(rel) or rel.startswith(rels_skip):
+            continue
+        items.append((p, rel, p.stat().st_size))
+    essential = ("00_Infos/", "05_ANI_AAI/", "02_Sequences_16S_rRNA/", "09_Chemotaxonomy/chemotaxonomy_results.json")
+    while True:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p, rel, _ in items:
+                z.write(p, arc_prefix + rel)
+        if buf.tell() <= limit:
+            return buf.getvalue()
+        cand = sorted([x for x in items if not x[1].startswith(essential)], key=lambda x: -x[2])
+        if not cand:
+            return buf.getvalue()
+        drop = cand[: max(1, len(cand) // 20)]
+        print(f"  archive trop lourde ({buf.tell() // 1_000_000} Mo) : {len(drop)} gros fichier(s) retiré(s)", flush=True)
+        items = [x for x in items if x not in drop]
+
+
 def upload_results(aid, base):
     files = []
     prefix = f"results/{aid}"
     wanted = []
-    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM", "09_Chemotaxonomy", "10_Quality_and_Consistency"):
+    for sub in ("06_Figures", "07_Tableaux", "08_Article_IJSEM", "09_Chemotaxonomy", "10_Quality_and_Consistency",
+                "11_antiSMASH", "12_Osmoadaptation", "13_GTDB-Tk", "14_CAZymes"):
         wanted += [p for p in (base / sub).glob("*") if p.is_file() and not p.name.endswith(".log")]
     wanted += [p for p in (base / "08_Article_IJSEM" / "Figures_and_files_for_submission").glob("*") if p.is_file()]
     wanted += [p for p in (base / "05_ANI_AAI").glob("*") if p.suffix in (".tsv", ".xlsx", ".png")]
@@ -291,29 +334,13 @@ def upload_results(aid, base):
         if p.stat().st_size < 45_000_000 and storage_upload(f"{prefix}/{rel}", p.read_bytes(), "text/plain"):
             files.append({"path": f"{prefix}/{rel}", "name": p.name, "folder": "04_TYGS/a_soumettre", "size": p.stat().st_size})
     # état complet (sans les génomes) pour reprendre après TYGS
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in base.rglob("*"):
-            rel = p.relative_to(base).as_posix()
-            if not p.is_file() or rel.startswith(("01_Genomes/", "03_Articles/PDF/", "04_TYGS/a_soumettre/",
-                                                     "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte",
-                                                     "10_Quality_and_Consistency/proteins", "10_Quality_and_Consistency/pocp/")):
-                continue
-            z.write(p, rel)
-    storage_upload(f"{prefix}/state.zip", buf.getvalue(), "application/zip")
+    if not storage_upload(f"{prefix}/state.zip", zip_dir(base, ("03_Articles/PDF/", "04_TYGS/a_soumettre/")), "application/zip"):
+        print("  ATTENTION : état de l'analyse non enregistré (relance partielle et import TYGS impossibles)", flush=True)
     # archive de tout le dossier de résultats pour téléchargement
-    buf2 = io.BytesIO()
-    with zipfile.ZipFile(buf2, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in base.rglob("*"):
-            rel = p.relative_to(base).as_posix()
-            if p.is_file() and not rel.startswith(("01_Genomes/", "05_ANI_AAI/fastaai", "05_ANI_AAI/aai_exacte",
-                                                   "10_Quality_and_Consistency/proteins", "10_Quality_and_Consistency/pocp/",
-                                                   "10_Quality_and_Consistency/markers")):
-                z.write(p, f"{base.name}/{rel}")
-    if len(buf2.getvalue()) < 45_000_000:
-        if storage_upload(f"{prefix}/{base.name}_resultats.zip", buf2.getvalue(), "application/zip"):
-            files.append({"path": f"{prefix}/{base.name}_resultats.zip", "name": f"{base.name}_resultats.zip",
-                          "folder": "archive", "size": len(buf2.getvalue())})
+    arc = zip_dir(base, arc_prefix=f"{base.name}/")
+    if len(arc) <= MAX_OBJ and storage_upload(f"{prefix}/{base.name}_resultats.zip", arc, "application/zip"):
+        files.append({"path": f"{prefix}/{base.name}_resultats.zip", "name": f"{base.name}_resultats.zip",
+                      "folder": "archive", "size": len(arc)})
     return files
 
 
@@ -364,7 +391,14 @@ def run_job(job):
     steps, force = "all", ""
     rerun = [x for x in ((job.get("options") or {}).get("rerun_steps") or []) if x in RERUN_STEPS]
     if mode == "tygs":
-        state = storage_download(f"results/{aid}/state.zip")
+        try:
+            state = storage_download(f"results/{aid}/state.zip")
+        except requests.HTTPError:
+            update(aid, status="error", finished_at=now(),
+                   error="L'état de cette analyse n'a pas été enregistré (archive trop lourde avant la v1.18.1) : la relance "
+                         "partielle et l'import TYGS sont impossibles pour elle. Cliquez sur « ↻ Relancer » pour refaire "
+                         "toute l'analyse ; les suivantes n'auront plus ce problème.")
+            return
         base.mkdir(parents=True, exist_ok=True)
         zipfile.ZipFile(io.BytesIO(state)).extractall(base)
         fetch_tygs(job, base)
