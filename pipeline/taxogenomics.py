@@ -3607,6 +3607,14 @@ def closest_to(ctx, i, gt):
             "dDDH_txt": ddh_txt(ddh, i, best), "r16": rrna_identity(ctx, i, best)}
 
 
+def pair_values(ctx, i, j):
+    """ANI/AAI/dDDH/16S entre deux génomes donnés (même forme que closest_to)."""
+    ani, aai, ddh = load_ogri(ctx)
+    d_ = ddh_get(ddh, i, j)
+    return {"ref": j, "ANI": ani_pair(ani, i, j), "AAI": aai_pair(aai, i, j),
+            "dDDH": (float(d_["dDDH_d4"]) if d_ else None), "dDDH_txt": ddh_txt(ddh, i, j), "r16": rrna_identity(ctx, i, j)}
+
+
 def user_singletons(ctx, gt, clusters):
     inc = {i for c in clusters for i in c}
     return [u for u in gt.loc[gt.role == "user", "id"] if u not in inc]
@@ -6646,9 +6654,11 @@ def step_article(ctx):
                     f"which has priority ({ys} versus {yj})."))
     else:
         for u, ref in D["member"]:
-            c = closest_to(ctx, u, gt)
-            P(f"Strain {md_species(g.loc[u, 'species'])} shared an ANI value of {fnum(c['ANI'], 1)}%, an AAI value of "
-              f"{fnum(c['AAI'], 1)}% and " + (f"a dDDH value of {c['dDDH_txt']}%" if c["dDDH"] is not None else tbc("dDDH (TYGS)"))
+            c = pair_values(ctx, u, ref)   # valeurs avec l'espèce de rattachement elle-même (aussi entre génomes personnels)
+            ani_t = f"an ANI value of {fnum(c['ANI'], 1)}%" if not pd.isna(c["ANI"]) else tbc("ANI")
+            aai_t = f"an AAI value of {fnum(c['AAI'], 1)}%" if not pd.isna(c["AAI"]) else tbc("AAI")
+            P(f"Strain {md_species(g.loc[u, 'species'])} shared {ani_t}, {aai_t} and "
+              + (f"a dDDH value of {c['dDDH_txt']}%" if c["dDDH"] is not None else tbc("dDDH (TYGS)"))
               + f" with {short(ref)}, indicating that it belongs to this species (Table ⟦T:t4⟧).")
         if not D["member"]:
             P(f"No pair of type strains exceeded the species delineation thresholds. {tbc('discussion')}")
