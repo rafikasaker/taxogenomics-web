@@ -10,6 +10,7 @@
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.121.0",
+    "fflate": "^0.8.2",
     "next": "15.5.31",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
