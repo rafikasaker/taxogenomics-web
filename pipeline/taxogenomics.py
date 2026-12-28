@@ -5003,6 +5003,50 @@ def _consensus(D, col, min_frac=0.6):
     return (v, sorted({k for k in keys[v] if k})) if c / n >= min_frac else (None, [])
 
 
+GENUS_THEMES = [  # (motif dans titres/résumés, formulation) — thèmes d'intérêt du genre, cités d'après les articles
+    (r"halophil|halotoleran|hypersaline|saline|salt", "tolerate or require high salt concentrations"),
+    (r"thermophil|hot spring|thermotoleran", "grow at elevated temperatures"),
+    (r"psychro|cold[- ]adapted|antarctic|arctic|glacier", "are adapted to cold environments"),
+    (r"antibiotic|antimicrobial|antibacterial|antifungal|bioactive|secondary metabolite|biosynthetic gene cluster", "produce bioactive secondary metabolites"),
+    (r"amylase|cellulase|xylanase|protease|lipase|chitinase|extracellular enzyme", "produce extracellular hydrolytic enzymes"),
+    (r"plant growth|rhizosphere|endophyt|phytohormone|nitrogen fixation|siderophore", "interact with plants"),
+    (r"degrad|bioremediation|hydrocarbon|pesticide|pollut|xenobiotic", "degrade pollutants or xenobiotic compounds"),
+    (r"pathogen|clinical|infection|patient|hospital", "have been recovered from clinical sources"),
+    (r"gut|intestin|insect|animal host|symbio", "are associated with animal hosts"),
+]
+
+
+def genus_interest_paragraph(D, rb, G):
+    """Paragraphe d'introduction sur l'intérêt du genre et sa dynamique taxonomique, tiré des titres et résumés des
+    articles du genre (bibliographie) et des années de description des espèces ; chaque affirmation est citée (D-72)."""
+    bib = D.get("bib")
+    out = []
+    if bib is not None and len(bib):
+        txts = {k: (str(r.get("title", "")) + " " + str(r.get("abstract", ""))).lower() for k, r in bib.iterrows()}
+        found = []
+        for pat, phrase in GENUS_THEMES:
+            ks = [k for k, t in txts.items() if re.search(pat, t)]
+            if len(ks) >= 2 or (ks and len(txts) <= 4):
+                found.append((len(ks), phrase, ks[:4]))
+        found.sort(key=lambda x: -x[0])
+        if found:
+            bits = [f"{ph} {rb.cite(*ks)}" for _, ph, ks in found[:4]]
+            out.append(f"Several members of the genus {G} " + andjoin(bits) + ".")
+    gt = D["gt"]
+    yrs = pd.to_numeric(gt.loc[gt.role == "ingroup", "year"], errors="coerce") if "year" in gt else pd.Series(dtype=float)
+    if len(yrs.dropna()) >= 3:
+        this = dt.date.today().year
+        recent = gt.loc[(gt.role == "ingroup") & (yrs >= this - 5)]
+        if len(recent):
+            names = [md_species(x) for x in recent["species"].tolist()[:4]]
+            keys = [D["desc"].get(x, "") for x in recent["species"]]
+            out.append(("The genus has expanded rapidly in recent years: " if len(recent) >= 4 else "")
+                       + (f"{len(recent)} of its species with genome sequences were described since {this - 5}, including "
+                          if len(recent) >= 4 else f"Species described since {this - 5} include ") + andjoin(names)
+                       + (f" {rb.cite(*[k for k in keys if k][:4])}" if any(keys) else "") + ".")
+    return " ".join(out)
+
+
 def genus_traits_sentence(D, rb, G):
     """Caractères du genre (consensus des descriptions originales) et plage de G+C des génomes des souches types."""
     bits, keys = [], []
@@ -5325,6 +5369,127 @@ def tree_files(ctx):
             "MP": ctx.p("rrna", "phylogenie_16S", "MP_mpboot.treefile"),
             "core": ctx.p("fig", "Fig4_core_genome_bac120.nwk"),
             "GBDP": ctx.p("fig", "Fig1_GBDP_TYGS.nwk")}
+
+
+def genome_feature_counts(ctx, gid, fl):
+    """Gènes prédits (Prodigal) et copies d'ARNr 16S (barrnap) de la souche étudiée ; le reste (PGAP) à compléter (D-71)."""
+    parts = []
+    try:
+        faa = ctx.p("qc", "proteins", f"{gid}.faa")
+        if faa.exists():
+            n = sum(1 for l_ in open(faa) if l_.startswith(">"))
+            parts.append(f"Prodigal predicted {n:,} protein-coding genes")
+    except Exception:
+        pass
+    try:
+        f16 = ctx.p("rrna", "extraites_des_genomes", f"{gid}_16S.fasta")
+        if f16.exists():
+            n16 = sum(1 for _ in SeqIO.parse(f16, "fasta"))
+            parts.append(f"barrnap detected {n16} 16S rRNA gene cop{'ies' if n16 != 1 else 'y'}"
+                         + (" (several of them partial, at contig ends)" if any(len(r.seq) < 1200 for r in SeqIO.parse(f16, "fasta")) else ""))
+    except Exception:
+        pass
+    txt = (andjoin(parts)[0].upper() + andjoin(parts)[1:] + " in the genome of strain " + fl + ". ") if parts else ""
+    return txt + tbc("numbers of genes, CDSs, pseudogenes, tRNA and ncRNA genes from the PGAP annotation")
+
+
+def _chemo_query_result(ctx, gid):
+    f = ctx.p("chemo", "chemotaxonomy_results.json") if "chemo" in ctx.d else None
+    try:
+        res = json.loads(f.read_text()) if f and f.exists() else {}
+    except Exception:
+        res = {}
+    for q, R in (res.get("queries") or {}).items():
+        return q, R, res
+    return None, None, res
+
+
+def novel_abstract_facts(ctx, D, f0, fl, G, short, clade_phrase, SMASH, CZC, OSMO):
+    """Phrases du résumé tirées des résultats eux-mêmes : valeurs les plus élevées, position phylogénomique,
+    chimiotaxonomie in silico, gènes de métabolites secondaires et CAZymes (D-71)."""
+    out = []
+    gt = D["gt"]
+    try:
+        c = closest_to(ctx, f0, gt)
+    except Exception:
+        c = None
+    if c and not pd.isna(c["ANI"]):
+        vals = [f"ANI {fnum(c['ANI'], 1)}%"] + ([f"AAI {fnum(c['AAI'], 1)}%"] if not pd.isna(c["AAI"]) else []) \
+               + ([f"dDDH {c['dDDH_txt']}%"] if c["dDDH"] is not None else [])
+        out.append(f"The highest values were obtained with {short(c['ref'])} ({', '.join(vals)}). ")
+    try:
+        cp = clade_phrase(f0)
+        ph = [k for k in ("GBDP", "core") if k in cp]
+        if ph:
+            nb = [x for x in cp[ph[0]][0] if x in D["g"].index]
+            if nb:
+                lst = [short(x) for x in nb[:2]] + ([f"{len(nb) - 2} other type strain{'s' if len(nb) > 3 else ''}"] if len(nb) > 2 else [])
+                out.append(f"In the {'whole-genome' if ph[0] == 'GBDP' else 'core-genome'} phylogeny, it formed a lineage with "
+                           f"{andjoin(lst)}. ")
+    except Exception:
+        pass
+    q, R, res = _chemo_query_result(ctx, f0)
+    if R:
+        nn = R["nearest"][0]
+        out.append(f"In silico chemotaxonomy, based on the enzymes of the fatty acid, polar lipid, peptidoglycan and quinone "
+                   f"pathways, placed the strain closest to the genus *{nn}*. ")
+    extra = []
+    if SMASH and f0 in SMASH:
+        regs = SMASH[f0].get("regions", [])
+        types = defaultdict(int)
+        for r in regs:
+            for t_ in re.split(r"[,;]", r["Type"]):
+                if t_.strip():
+                    types[t_.strip()] += 1
+        top = [t for t, _ in sorted(types.items(), key=lambda x: -x[1])[:3]]
+        extra.append(f"{len(regs)} biosynthetic gene cluster regions" + (f" (mainly {andjoin(top)})" if top else ""))
+    if len(CZC):
+        col = next((cc for cc in CZC.columns if D["g"].loc[f0, "label"] == cc or str(cc).startswith(str(D["g"].loc[f0, "species"]))), None) \
+            if f0 in D["g"].index else None
+        if col is not None and "Total CAZyme genes" in CZC.index:
+            extra.append(f"{int(CZC.loc['Total CAZyme genes', col])} carbohydrate-active enzyme genes")
+    if len(OSMO):
+        oc = next((cc for cc in OSMO.columns if f0 in D["g"].index and str(cc).startswith(str(D["g"].loc[f0, "species"]))), None)
+        if oc is not None:
+            ect = OSMO[(OSMO["Gene"].astype(str).str.match(r"^ect[ABC]$")) & (pd.to_numeric(OSMO[oc], errors="coerce") > 0)]
+            if len(ect) >= 3:
+                extra.append("the ectoine biosynthesis genes *ectABC*")
+    if extra:
+        out.append("Its genome encodes " + andjoin(extra) + ". ")
+    return "".join(out)
+
+
+def novel_evidence_summary(ctx, D, f0, fl, G, short, clade_phrase):
+    """Bilan des lignes de preuve pour la conclusion (chaque élément vient des résultats calculés)."""
+    ev = []
+    try:
+        rk = rank_16S(ctx, D, f0)
+        if rk:
+            ev.append(f"a 16S rRNA gene sequence similarity of at most {rk[0][1]:.2f}% with the type strains of {G} "
+                      f"(closest, {short(rk[0][0])})")
+    except Exception:
+        pass
+    try:
+        c = closest_to(ctx, f0, D["gt"])
+        if c and not pd.isna(c["ANI"]):
+            ev.append(f"ANI and AAI values of at most {fnum(c['ANI'], 1)}% and "
+                      f"{fnum(c['AAI'], 1) if not pd.isna(c['AAI']) else 'n.d.'}%"
+                      + (f" and a dDDH value of {c['dDDH_txt']}%" if c["dDDH"] is not None else "")
+                      + ", below the species thresholds")
+    except Exception:
+        pass
+    try:
+        cp = clade_phrase(f0)
+        if any(k in cp for k in ("GBDP", "core")):
+            ev.append("a distinct lineage in the phylogenomic trees")
+    except Exception:
+        pass
+    q, R, _ = _chemo_query_result(ctx, f0)
+    if R:
+        ev.append(f"an in silico chemotaxonomic profile closest to the genus *{R['nearest'][0]}*")
+    if not ev:
+        return ""
+    return f"In summary, strain {fl} shows " + andjoin(ev) + "."
 
 
 def sister_clade(tree_file, leaf, og=None):
@@ -6081,6 +6246,7 @@ def step_article(ctx):
                   f"reached the species boundaries of 70% (dDDH) and 95–96% (ANI, AAI). ",
                   f"Genome relatedness to every recognised {G} species stayed below the species cut-offs, whether measured by "
                   f"dDDH (<70%), ANI or AAI (<95–96%). ")
+        abs_ += novel_abstract_facts(ctx, D, f0, fl, G, short, clade_phrase, SMASH, CZC, OSMO)
         abs_ += (f"{tbc('main phenotypic and chemotaxonomic features: cell-wall diamino acid, polar lipids, menaquinones, major fatty acids')}. "
                  + V("abs4", f"The draft genome is {fnum(s / 1e6, 1)} Mbp long, with a DNA G+C content of {fnum(gc, 1)} mol%. ",
                      f"Its genome ({fnum(s / 1e6, 1)} Mbp) has a G+C content of {fnum(gc, 1)} mol%. ",
@@ -6185,6 +6351,9 @@ def step_article(ctx):
                f"{rb.cite('lpsn')} {lpsn_ref}" + (f"; the type species is {md_species(ts_name)}" if ts_name else "") + ". ")
     intro += genus_traits_sentence(D, rb, G) + habitat_sentence(D, rb, G) + " " + chemo_sentence(D, rb)
     P(intro)
+    _gi = genus_interest_paragraph(D, rb, G)
+    if _gi:
+        P(_gi)
     if mode == "novel":
         P(V("intro3", f"During {tbc('context of the study: survey, habitat, aim')}, strain {fl} was recovered from {tbc('sample and location')}. "
                       f"Here we describe its characterisation by genome-based and phenotypic methods, which shows that it belongs "
@@ -6584,7 +6753,7 @@ def step_article(ctx):
              (qc_load(ctx).get(f0)))
           + f"the limits recommended for genome-based taxonomy (≥95% completeness, ≤5% contamination) "
           f"{rb.cite('checkm', 'riesco2024')} (Table ⟦T:t1⟧). "
-          f"{tbc('number of genes, CDSs, pseudogenes, tRNA, rRNA and ncRNA genes (PGAP)')}")
+          + genome_feature_counts(ctx, f0, fl))
         cp = clade_phrase(f0)
         ph = [k for k in ("GBDP", "core") if k in cp]
         nb = cp[ph[0]][0] if ph else []
@@ -6709,6 +6878,9 @@ def step_article(ctx):
         P(osmo_results_text(OSMO, mode, rb), style="Paragraph")
     H2("Conclusion")
     if mode == "novel":
+        ev_ = novel_evidence_summary(ctx, D, f0, fl, G, short, clade_phrase)
+        if ev_:
+            P(ev_, style="Paragraph")
         P(V("conc", f"Phylogenetic, genomic, phenotypic and chemotaxonomic data concur in distinguishing strain {fl} from the "
                     f"recognised species of {G}. We therefore propose the new species {newsp.rstrip('.')}., with {fl} as its type strain.",
             f"Strain {fl} differs from all {G} species with validly published names in its genome relatedness values, its "
@@ -7967,6 +8139,23 @@ def step_chemotax(ctx):
                              "always_nearest": all(min(dk, key=lambda g: dk[g][i]) == near[0] for i in range(len(range(2, Kmax + 1)))),
                              "dk": dk}
     Zw = linkage(Pall.values[:, :K], method="ward")
+    # position dans la classification de Ward : plus petit groupe contenant la souche et au moins 3 références (D-70)
+    labs_w = list(Pall.index)
+    for q in queries:
+        qi, n0, mem = labs_w.index(q), len(labs_w), {}
+        for t_, (a_, b_, _, _) in enumerate(Zw):
+            m_ = mem.get(int(a_), [int(a_)]) + mem.get(int(b_), [int(b_)])
+            mem[n0 + t_] = m_
+            refs_ = [labs_w[i] for i in m_ if labs_w[i] in genus_of and labs_w[i] not in queries]
+            if qi in m_ and len(refs_) >= 3:
+                gc_ = defaultdict(int)
+                for r_ in refs_:
+                    gc_[genus_of[r_]] += 1
+                top_ = max(gc_, key=gc_.get)
+                res["queries"][q]["ward"] = {"genus": top_, "n": len(refs_), "n_top": gc_[top_], "genera": dict(gc_),
+                                             "sisters": refs_[:6]}
+                break
+    res["cent2"] = {g: [float(cent[g][0]), float(cent[g][1])] for g in gen_arr}
     # ---- marqueurs (Table S1 + enzymes les plus discriminantes, calculées)
     def present(n, ec):
         return any(counts[n].get(f"{p}|{ec}", 0) > 0 for p in CHEMO_PATHWAYS)
@@ -7994,8 +8183,11 @@ def step_chemotax(ctx):
                              f"% {g0}": round(100 * f0), "Compared genus": g, "% compared genus": round(100 * f1),
                              "Difference (points)": round(100 * (f0 - f1)),
                              **{q: ("+" if present(q, ec) else "−") for q in queries}})
-        pd.DataFrame(disc).assign(absd=lambda d: d["Difference (points)"].abs()).sort_values("absd", ascending=False) \
-            .drop(columns="absd").head(40).to_excel(ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", index=False)
+        DD_ = pd.DataFrame(disc).assign(absd=lambda d: d["Difference (points)"].abs()).sort_values("absd", ascending=False) \
+            .drop(columns="absd").head(40)
+        DD_.to_excel(ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", index=False)
+        res["disc_top"] = DD_.head(6).to_dict(orient="records")
+        res["disc_g0"] = g0
     (ctx.d["chemo"] / "chemotaxonomy_results.json").write_text(json.dumps(res, indent=1))
     chemo_figures(ctx, X, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, tS1, target)
     chemo_sections(ctx, res, tS1, gen_arr, queries, target)
@@ -8629,19 +8821,19 @@ def chemo_texts(ctx, res, tS1, queries, rb):
                   f"{R['pc'][0]:.2f}, PC2 = {R['pc'][1]:.2f}) lay closest to the *{nn[0]}* type strains (Fig. X A). In the "
                   f"Bray–Curtis PCoA, in which the first two axes explained {100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the "
                   f"variance, strain {ql} was {R['pco_d'][nn[0]]:.2f} units from the *{nn[0]}* centroid (Fig. X B). "
-                  f"{tbc('describe the position of the genus clusters')}")
+                  f"{_chemo_cluster_sentence(res)}")
         Rp.append(f"In K-dimensional PCA space, strain {ql} was nearest to the *{nn[0]}* centroid (D = {R['dist'][nn[0]]:.2f}){dtxt} "
                   f"(Fig. X C). The distance to the *{nn[0]}* centroid was {'below' if R['dist'][nn[0]] < m else 'above'} the "
                   f"within-genus mean of *{nn[0]}* ({m:.2f} ± {s_:.2f}). *{nn[0]}* was "
                   + ("the closest genus for every number of components tested" if R["always_nearest"] else
                      "not the closest genus for every number of components tested")
-                  + f" (K = 2 to {res['K'] + 5}; Fig. X D). {tbc('position of the strain in the Ward dendrogram (Fig. X E)')}")
+                  + f" (K = 2 to {res['K'] + 5}; Fig. X D). {_chemo_ward_sentence(R, ql)}")
         if q0 in tS1.columns:
             pres = [g for g, q in zip(tS1["Gene"], tS1[q0]) if q == "+"]
             absn = [g for g, q in zip(tS1["Gene"], tS1[q0]) if q != "+"]
             Rp.append(f"Strain {ql} carried {len(pres)} of the {len(tS1)} diagnostic marker genes "
                       f"({', '.join('*' + x + '*' for x in pres)}) and lacked {', '.join('*' + x + '*' for x in absn) or 'none'} "
-                      f"(Fig. S1, Table S1). {tbc('markers that separate the closest genera (see Table S2)')}")
+                      f"(Fig. S1, Table S1). {_chemo_disc_sentence(res, q0, ql)}")
     else:
         Rp.append(tbc("no annotation of the query strain was provided: add its BV-BRC annotation export"))
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
@@ -8667,6 +8859,54 @@ def chemo_load(ctx):
         return None
     res = json.loads(f.read_text())
     return res, pd.read_excel(t, dtype=str).fillna(""), list(res.get("queries", {}).keys())
+
+
+def _chemo_cluster_sentence(res):
+    """Position des genres sur PC1/PC2 d'après leurs centroïdes (D-70)."""
+    c2 = res.get("cent2") or {}
+    if len(c2) < 2:
+        return ""
+    pos = sorted(c2, key=lambda g: c2[g][0])
+    lo, hi = pos[0], pos[-1]
+    side = lambda v: "positive" if v > 0 else "negative"
+    txt = (f"Along PC1, the *{lo}* type strains were centred at {side(c2[lo][0])} values ({c2[lo][0]:.2f}) and the *{hi}* "
+           f"type strains at {side(c2[hi][0])} values ({c2[hi][0]:.2f})")
+    mid = pos[1:-1]
+    if mid:
+        txt += ", the centroids of " + andjoin([f"*{g}*" for g in mid]) + " lying in between"
+    py = sorted(c2, key=lambda g: c2[g][1])
+    if py[0] not in (lo, hi) or py[-1] not in (lo, hi):
+        txt += f"; PC2 mainly separated *{py[-1]}* ({c2[py[-1]][1]:.2f}) from *{py[0]}* ({c2[py[0]][1]:.2f})"
+    return txt + " (Fig. X A)."
+
+
+def _chemo_ward_sentence(R, ql):
+    w = R.get("ward")
+    if not w:
+        return ""
+    others = {g: n for g, n in w["genera"].items() if g != w["genus"]}
+    txt = (f"In the Ward dendrogram, strain {ql} joined a group of {w['n']} type strain{'s' if w['n'] > 1 else ''}, "
+           + (f"all of the genus *{w['genus']}*" if not others else
+              f"{w['n_top']} of the genus *{w['genus']}* and " + andjoin([f"{n} of *{g}*" for g, n in others.items()])))
+    agree = w["genus"] == R["nearest"][0]
+    txt += (f", consistent with the centroid distances (Fig. X E)." if agree else
+            f"; this differs from the centroid analysis, which placed it nearest to *{R['nearest'][0]}* (Fig. X E). "
+            + tbc("discuss the discrepancy between the Ward dendrogram and the centroid distances"))
+    return txt
+
+
+def _chemo_disc_sentence(res, q0, ql):
+    top = [d for d in (res.get("disc_top") or []) if abs(d.get("Difference (points)", 0)) >= 40][:3]
+    if not top:
+        return ""
+    g0 = res.get("disc_g0", "")
+    parts = []
+    for d in top:
+        gs = d.get(f"% {g0}")
+        parts.append(f"EC {d['EC']} ({d.get('Pathway(s)', '').split(';')[0]}; {gs}% of *{g0}* versus "
+                     f"{d['% compared genus']}% of *{d['Compared genus']}* type strains"
+                     + (f"; {'present' if d.get(q0) == '+' else 'absent'} in strain {ql}" if q0 in d else "") + ")")
+    return "The enzymes that best separated *" + g0 + "* from the other genera were " + andjoin(parts) + " (Table S2)."
 
 
 def chemo_sections(ctx, res, tS1, gen_arr, queries, target):
