@@ -7,6 +7,7 @@ import { uploadFile } from "@/lib/upload";
 import EvidencePanel, { QcSummary } from "@/components/Evidence";
 import ExplainModal, { ExplainButton, type Explanation } from "@/components/Explain";
 import PartialRerun from "@/components/PartialRerun";
+import GenomeDownloads from "@/components/GenomeDownloads";
 
 const fileUrl = (f: FileRef, dl = false) => `/api/file?path=${encodeURIComponent(f.path)}${dl ? "&dl=1" : ""}`;
 
@@ -261,6 +262,11 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
                 </div>
               </li>
             )}
+            {(a.results?.genomes ?? []).some((g) => g.role !== "user") && (
+              <li><b>{tygsUploads.length ? "2 bis" : "2"}.</b> Si vous préférez téléverser vous-même les génomes de référence téléchargés via LPSN/NCBI :
+                <div className="mt-1.5"><GenomeDownloads genomes={a.results?.genomes} compact /></div>
+              </li>
+            )}
             <li><b>{tygsUploads.length ? 3 : 2}.</b> Quand TYGS envoie l&apos;e-mail « results », collez ici le lien de la page de résultats :
               <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                 <input className="input font-mono" placeholder="https://tygs.dsmz.de/user_requests/…" value={tygsUrl} onChange={(e) => setTygsUrl(e.target.value)} />
@@ -425,6 +431,7 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
 
           {tab === "fichiers" && (
             <div className="grid gap-4 md:grid-cols-2">
+              <GenomeDownloads genomes={a.results.genomes} />
               {Object.entries(grouped).sort().map(([folder, fs]) => (
                 <div key={folder} className="card p-5">
                   <h3 className="mb-2 font-semibold">{FOLDERS[folder] ?? folder}</h3>
