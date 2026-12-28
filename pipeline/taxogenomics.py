@@ -7942,6 +7942,41 @@ def chemo_auto_genera(ctx, target, gt, n_genera=4):
     return out
 
 
+def chemo_ref_matrix_file(ctx):
+    """Matrice de référence fournie (même format que le Dataset S1 : Pathway name, Pathway ID, EC number, puis une colonne
+    par souche) : mes_genomes/REFMATRIX__<nom>.xlsx/.csv/.tsv (D-77)."""
+    d = user_genome_dir(ctx)
+    for f in sorted(d.iterdir()) if d.exists() else []:
+        if f.is_file() and re.match(r"^REFMATRIX__.+\.(xlsx|xls|csv|tsv|txt)$", f.name, re.I):
+            return f
+    return None
+
+
+def chemo_read_matrix(f):
+    """Lit la matrice : {souche: {"voie|EC": n}} pour les souches de référence (nom binomial) et les autres colonnes à part."""
+    if f.suffix.lower() in (".xlsx", ".xls"):
+        d = pd.read_excel(f, dtype=str)
+    else:
+        d = pd.read_csv(f, sep=None, engine="python", dtype=str)
+    cols = {c.lower().strip(): c for c in d.columns}
+    ec_c = next((cols[c] for c in cols if c.startswith("ec")), None)
+    pid_c = next((cols[c] for c in cols if "pathway" in c and "id" in c), None)
+    if ec_c is None or pid_c is None:
+        raise RuntimeError("Matrice de référence : colonnes « Pathway ID » et « EC number » introuvables")
+    pid = d[pid_c].replace("", np.nan).ffill().astype(str).str.extract(r"(\d+)")[0].str.zfill(5)
+    keys = [f"{p_}|{str(e).strip().rstrip('.')}" for p_, e in zip(pid, d[ec_c])]
+    meta = {ec_c, pid_c} | {cols[c] for c in cols if c.startswith("pathway")}
+    refs, others = {}, {}
+    for c in d.columns:
+        if c in meta:
+            continue
+        v = pd.to_numeric(d[c], errors="coerce").fillna(0).astype(int).tolist()
+        prof = {k: n for k, n in zip(keys, v) if n > 0}
+        nm = re.sub(r"\s+", " ", str(c)).strip()
+        (refs if re.match(r"^[A-Z][a-z]+ [a-z][a-z-]+", nm) and " sp." not in nm else others)[nm] = prof
+    return refs, others
+
+
 def chemo_ref_annotation_files(ctx):
     """Annotations fournies pour des souches de référence absentes de BV-BRC : mes_genomes/REFANNOT__Genre_espece.<ext>."""
     d = user_genome_dir(ctx)
@@ -7991,6 +8026,9 @@ def step_chemotax(ctx):
         limits.update(lim_extra)
     else:
         genera_cfg, limits = parse_chemo_genera(raw)
+    mfile = chemo_ref_matrix_file(ctx)
+    if mfile is not None:
+        return step_chemotax_matrix(ctx, target, mfile)
     if not genera_cfg:
         (ctx.d["chemo"] / "A_LIRE.txt").write_text(
             "Chimiotaxonomie in silico non lancée : indiquez les genres voisins à comparer\n"
@@ -8059,6 +8097,38 @@ def step_chemotax(ctx):
         report = [r_ for r_ in report if r_["Strain"] != name]
         report.append({"Strain": name, "Genus": gname, "Assembly": "user-provided", "Annotation": f"user file ({f.name})",
                        "Status": "included (annotation provided by user)"})
+    _chemotax_core(ctx, gt, target, genera, counts, genus_of, report, ecmaps)
+
+
+def step_chemotax_matrix(ctx, target, mfile):
+    """Chimiotaxonomie sur une matrice de référence fournie (par ex. le Dataset S1 d'une étude précédente) : mêmes
+    souches de référence et mêmes comptes que l'étude d'origine ; la souche étudiée vient de son annotation BV-BRC,
+    ou à défaut des colonnes non binomiales de la matrice (par ex. « H148 ») (D-77)."""
+    gt = ctx.analysis_set()
+    ecmaps = kegg_ec_maps(ctx)
+    refs, others = chemo_read_matrix(mfile)
+    if len(refs) < 5:
+        raise RuntimeError(f"Matrice de référence {mfile.name} : moins de 5 souches de référence (colonnes « Genre espèce »)")
+    counts = dict(refs)
+    genus_of = {n: n.split()[0] for n in refs}
+    report = [{"Strain": n, "Genus": genus_of[n], "Assembly": "", "Annotation": f"reference matrix ({mfile.name})",
+               "Status": "included (reference matrix)"} for n in refs]
+    for name, gname, f in chemo_ref_annotation_files(ctx):   # annotations fournies : ajoutées ou à la place de la matrice
+        c = chemo_counts_export(f, ecmaps)
+        if c:
+            counts[name], genus_of[name] = c, gname
+            report = [r_ for r_ in report if r_["Strain"] != name]
+            report.append({"Strain": name, "Genus": gname, "Assembly": "user-provided", "Annotation": f"user file ({f.name})",
+                           "Status": "included (annotation provided by user)"})
+    genera = list(dict.fromkeys([target] + [genus_of[n] for n in counts]))
+    genera = [g for g in genera if any(genus_of[n] == g for n in counts)]
+    log.info(f"[Chimio] Matrice de référence {mfile.name} : {len(refs)} souches ({', '.join(genera)})"
+             + (f" ; autres colonnes : {', '.join(others)}" if others else ""))
+    _chemotax_core(ctx, gt, target if target in genera else genera[0], genera, counts, genus_of, report, ecmaps,
+                   matrix_queries=others)
+
+
+def _chemotax_core(ctx, gt, target, genera, counts, genus_of, report, ecmaps, matrix_queries=None):
     # vos souches : export d'annotation BV-BRC déposé dans mes_genomes (<nom>_BVBRC.tsv/.csv/.xlsx)
     queries = []
     users = gt[gt.role == "user"]
@@ -8080,6 +8150,12 @@ def step_chemotax(ctx):
         queries.append(lab)
         report.append({"Strain": lab, "Genus": "query", "Assembly": "local genome",
                        "Annotation": f"BV-BRC export ({hit[0].name})", "Status": "included (query strain)"})
+    if not queries and matrix_queries:   # pas d'annotation pour la souche étudiée : colonne(s) de la matrice fournie
+        for nm, c in matrix_queries.items():
+            counts[nm] = c
+            queries.append(nm)
+            report.append({"Strain": nm, "Genus": "query", "Assembly": "", "Annotation": "reference matrix column",
+                           "Status": "included (query strain, from the reference matrix)"})
     pd.DataFrame(report).to_csv(ctx.d["chemo"] / "chemotaxonomy_strains_report.tsv", sep="\t", index=False)
     refs_in = [n for n in counts if n not in queries]
     if len(refs_in) < 5 or len({genus_of[n] for n in refs_in}) < 2:
@@ -10649,7 +10725,8 @@ def main():
     sigch = json.dumps([str(ctx.cfg.get("chemotax_genera", "")), str(ctx.cfg.get("chemotax_variance", 0.8)),
                         sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)),
                         sorted(f"{f.name}:{f.stat().st_size}" for _, _, f in chemo_ref_annotation_files(ctx)), user_signature(ctx),
-                        "ec:" + str(ctx.cfg.get("chemotax_extra_ec", False)).lower()])
+                        "ec:" + str(ctx.cfg.get("chemotax_extra_ec", False)).lower(),
+                        (lambda mf: f"{mf.name}:{mf.stat().st_size}" if mf else "")(chemo_ref_matrix_file(ctx))])
     if sigch != (sigchf.read_text() if sigchf.exists() else sigch) and ctx.is_done("chemotax"):
         log.info("[Chimio] Genres voisins ou annotations modifiés : chimiotaxonomie refaite")
         ctx.done_flag("chemotax").unlink(missing_ok=True)
