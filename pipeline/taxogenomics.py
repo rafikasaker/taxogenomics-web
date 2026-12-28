@@ -4940,7 +4940,7 @@ def smash_results_text(D, SMASH, short, rb):
             sim = str(reg.get("Similarity", ""))
             if reg.get("Most similar known cluster") and (sim.lower() == "high" or (sim.endswith("%") and float(sim[:-1] or 0) >= 70)):
                 known.append(f"{reg['Most similar known cluster']} ({short(gid) if gid in g.index else gid}, {reg['Type']})")
-    txt = ("According to antiSMASH, " + "; ".join(parts) + " (Table ⟦ST:smash⟧; Fig. ⟦SF:smash⟧).")
+    txt = ("According to antiSMASH, " + "; ".join(parts) + " (Tables ⟦ST:smash⟧ and ⟦ST:smashpa⟧; Fig. ⟦SF:smash⟧).")
     if known:
         txt += f" Regions with high similarity to characterised clusters of the MIBiG database included {andjoin(list(dict.fromkeys(known))[:6])}."
     else:
@@ -5212,7 +5212,7 @@ def cazy_results_text(CZC, CZF, mode):
         tot = int(CZC.loc["Total CAZyme genes", c]) if "Total CAZyme genes" in CZC.index else int(CZC[c].sum())
         cl = ", ".join(f"{k} ({int(CZC.loc[k, c])})" for k in ["GH", "GT", "CE", "PL", "AA", "CBM"] if k in CZC.index and int(CZC.loc[k, c]))
         parts.append(f"{nm(c)} encoded {tot} CAZyme genes ({cl})")
-    txt = "According to run_dbcan, " + "; ".join(parts) + " (Table ⟦ST:cazy⟧; Fig. ⟦SF:cazy⟧)."
+    txt = "According to run_dbcan, " + "; ".join(parts) + " (Tables ⟦ST:cazy⟧ and ⟦ST:cazypa⟧; Fig. ⟦SF:cazy⟧)."
     if len(cols) >= 2 and len(CZF):
         only = []
         for f in CZF.index:
@@ -5411,7 +5411,7 @@ NUM_TOK = re.compile(r"⟦(F|SF|T|ST|DS):([a-z0-9_]+)⟧")
 NUM_DEFAULT = {"F": ["gbdp", "heat", "ml16", "core", "chem"],
                "SF": ["nj16", "mp16", "gtdb", "tlc", "chemdot", "dist", "smash", "cazy"],
                "T": ["t1", "t2", "t3", "t4"],
-               "ST": ["s16", "notincl", "s2orig", "physall", "chemmark", "chemdisc", "smash", "cazy", "osmo"],
+               "ST": ["s16", "notincl", "s2orig", "physall", "chemmark", "chemdisc", "smash", "smashpa", "cazy", "cazypa", "osmo"],
                "DS": ["genomes", "aln16", "chemmat"]}
 NUM_PREFIX = {"F": "", "T": "", "SF": "S", "ST": "S", "DS": "S"}
 FIG_FILES = {("F", "gbdp"): "Fig1_GBDP_TYGS", ("F", "heat"): "Fig2_Heatmap_ANI_AAI", ("F", "ml16"): "Fig3_16S_ML",
@@ -6405,14 +6405,14 @@ def step_article(ctx):
           f"{'both methods' if CZM.get('min_tools', 2) >= 2 and len(mm) == 2 else 'at least two methods' if CZM.get('min_tools', 2) >= 2 else 'the method'} "
           f"agreed. Glycoside hydrolases (GH), glycosyltransferases (GT), polysaccharide lyases (PL), carbohydrate esterases "
           f"(CE), auxiliary activities (AA) and carbohydrate-binding modules (CBM) were compared between strains "
-          f"(Table ⟦ST:cazy⟧; Fig. ⟦SF:cazy⟧).", style="Paragraph")
+          f"(Tables ⟦ST:cazy⟧ and ⟦ST:cazypa⟧; Fig. ⟦SF:cazy⟧).", style="Paragraph")
     if SMASH:
         vers = sorted({r.get("version", "") for r in SMASH.values() if r.get("version")})
         P(f"Biosynthetic gene clusters (BGCs) of secondary metabolites were predicted in the genomes of "
           f"{andjoin([short(i) if i in g.index else i for i in SMASH])} with the antiSMASH web server "
           f"(version {', '.join(vers) or '?'}) {rb.cite('antismash8')}, using relaxed detection strictness, gene prediction with "
           f"Prodigal, KnownClusterBlast and comparison with the MIBiG database {rb.cite('mibig4')}. The number and types of BGC "
-          f"regions were compared between strains (Table ⟦ST:smash⟧; Fig. ⟦SF:smash⟧).", style="Paragraph")
+          f"regions were compared between strains (Tables ⟦ST:smash⟧ and ⟦ST:smashpa⟧; Fig. ⟦SF:smash⟧).", style="Paragraph")
     if len(OSMO):
         oc = [c for c in OSMO.columns if c not in ("Category", "Gene", "Product", "Profile")]
         P(("To assess whether the differing salt requirements reported in the original species descriptions correspond to a "
@@ -7032,6 +7032,14 @@ def step_article(ctx):
                       "A region assigned to several types (hybrid) is counted under each type; the total is the number of distinct "
                       "regions. The coordinates, most similar known clusters (MIBiG) and similarity confidence of every region are "
                       "given in the file antiSMASH_comparison.xlsx."))
+        types_ = [t_ for t_ in SMASH_C.index if t_ != "Total regions"]
+        stabs.append(("Table ⟦ST:smashpa⟧",
+                      "Presence (+) or absence (−) of each type of biosynthetic gene cluster (BGC) region predicted by antiSMASH "
+                      "in the genomes compared.",
+                      ["BGC type"] + labs_,
+                      [[t_] + [("+" if int(SMASH_C.loc[t_, c]) > 0 else "−") for c in cols_] for t_ in types_],
+                      "+, at least one region of this type detected; −, no region of this type detected (relaxed strictness). "
+                      "Hybrid regions are counted under each of their types."))
         scaps.append(("Fig. ⟦SF:smash⟧", "Number of biosynthetic gene cluster regions of each type predicted by antiSMASH in the "
                       "genomes compared (relaxed detection strictness). Hybrid regions are counted under each of their types."))
     if len(CZC):
@@ -7044,6 +7052,14 @@ def step_article(ctx):
                       "GH, glycoside hydrolases; GT, glycosyltransferases; PL, polysaccharide lyases; CE, carbohydrate esterases; "
                       "AA, auxiliary activities; CBM, carbohydrate-binding modules. Counts per family are given in "
                       "CAZymes_comparison.xlsx."))
+        if len(CZF):
+            stabs.append(("Table ⟦ST:cazypa⟧",
+                          "Presence (+) or absence (−) of each carbohydrate-active enzyme (CAZyme) family, annotated with run_dbcan "
+                          "(dbCAN3), in the genomes compared.",
+                          ["Family"] + [md_species(" ".join(c.split()[:2])) + (" " + Tm(" ".join(c.split()[2:])) if len(c.split()) > 2 else "") for c in CZF.columns],
+                          [[f_] + [("+" if int(CZF.loc[f_, c]) > 0 else "−") for c in CZF.columns] for f_ in CZF.index],
+                          "+, at least one domain of the family detected; −, family not detected. Families are grouped by class "
+                          "(GH, GT, PL, CE, AA, CBM); copy numbers are given in CAZymes_comparison.xlsx."))
         scaps.append(("Fig. ⟦SF:cazy⟧", "Number of carbohydrate-active enzyme domains of each class (GH, GT, PL, CE, AA, CBM) "
                       "predicted with run_dbcan (dbCAN3) in the genomes compared."))
     if GTI:
@@ -7202,6 +7218,8 @@ def step_article(ctx):
                          (ctx.p("fig", "FigS_Frequency_distribution.tif"), "SF:dist"),
                          (ctx.p("fig", "FigS_antiSMASH_BGC.png"), "SF:smash"),
                          (ctx.d["smash"] / "antiSMASH_comparison.xlsx", "ST:smash"),
+                         (ctx.d["smash"] / "antiSMASH_presence_absence.xlsx", "ST:smashpa"),
+                         (ctx.d["cazy"] / "CAZymes_presence_absence.xlsx", "ST:cazypa"),
                          (ctx.d["osmo"] / "Osmoadaptation_genes.xlsx", "ST:osmo"),
                          (ctx.p("fig", "FigS_CAZymes.png"), "SF:cazy"),
                          (ctx.d["cazy"] / "CAZymes_comparison.xlsx", "ST:cazy"),
@@ -7892,8 +7910,11 @@ def step_chemotax(ctx):
         raise RuntimeError("Trop peu de souches de référence annotées dans BV-BRC (au moins 5, dans 2 genres)")
     # matrice souche x gène (voie|EC) — lignes : liste KEGG intégrée + toutes les EC observées
     keys = [f"{p}|{e}" for p, ecs in CHEMO_EC_FALLBACK.items() for e in ecs]
-    for c in counts.values():
-        keys += [k for k in c if k not in keys and k.split("|")[0] in CHEMO_PATHWAYS]
+    # liste d'enzymes du modèle du labo (KEGG, 105 EC) ; les autres EC observées seulement sur option (D-69) : des enzymes
+    # rares hors liste, surpondérées par les z-scores, déplaçaient la souche dans la classification de Ward
+    if str(ctx.cfg.get("chemotax_extra_ec", False)).lower() in ("true", "1", "yes", "oui"):
+        for c in counts.values():
+            keys += [k for k in c if k not in keys and k.split("|")[0] in CHEMO_PATHWAYS]
     keys = sorted(dict.fromkeys(keys), key=lambda k: (list(CHEMO_PATHWAYS).index(k.split("|")[0]), keys.index(k)))
     order = queries + sorted(refs_in, key=lambda n: (genera.index(genus_of[n]), n))
     M = pd.DataFrame({n: [int(counts[n].get(k, 0)) for k in keys] for n in order}, index=keys)
@@ -8008,6 +8029,37 @@ def _species_label_math(nm, query=False):
     return out
 
 
+def _robust_limits(ax, P, gen_arr, col, keep_pts, q=(3, 97), pad=0.12):
+    """Axes limités au gros du nuage (percentiles), en gardant les souches étudiées et le centroïde ; les points
+    au-delà sont dessinés au bord sous forme de triangles pointant vers leur position, avec une note."""
+    allp = np.vstack([P.loc[v].values[:, :2] for v in gen_arr.values()] + [np.atleast_2d(x) for x in keep_pts])
+    lims = []
+    for d in (0, 1):
+        lo, hi = np.percentile(allp[:, d], q)
+        for x in keep_pts:
+            lo, hi = min(lo, x[d]), max(hi, x[d])
+        span = (hi - lo) or 1.0
+        lo, hi = lo - pad * span, hi + pad * span
+        full = (allp[:, d].min(), allp[:, d].max())
+        lims.append((max(lo, full[0] - pad * span), min(hi, full[1] + pad * span)))
+    (x0, x1), (y0, y1) = lims
+    n_out = 0
+    for g, v in gen_arr.items():
+        for x, y in P.loc[v].values[:, :2]:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                continue
+            n_out += 1
+            mk = "<" if x < x0 else ">" if x > x1 else "v" if y < y0 else "^"
+            ax.scatter(min(max(x, x0), x1), min(max(y, y0), y1), marker=mk, s=70, color=col[g], edgecolor="black",
+                       linewidth=0.6, zorder=4, clip_on=False)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    if n_out:
+        ax.text(0.99, 0.01, f"{n_out} point{'s' if n_out > 1 else ''} beyond the axes (triangles at the edge)", transform=ax.transAxes,
+                ha="right", va="bottom", fontsize=8.5, color="#555555")
+    return n_out
+
+
 def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, queries, res, Zw, var, pco_var, K, Kmax, target):
     """Figure de chimiotaxonomie au format du modèle du labo (A PCA, B PCoA, C distances, D stabilité, E Ward)."""
     from scipy.cluster.hierarchy import dendrogram
@@ -8055,6 +8107,8 @@ def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, querie
                 ax.annotate(f"D = {dd:.2f}", qp, xytext=(-18, -38), textcoords="offset points", fontsize=12, fontweight="bold",
                             ha="center", bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#595959", lw=1.2), zorder=7,
                             arrowprops=dict(arrowstyle="-", color="#595959", lw=0.8))
+        if k == 0:   # PCA : échelle resserrée sur le nuage (D-68) ; points extrêmes ramenés au bord en triangles
+            _robust_limits(ax, P, gen_arr, col, [P.loc[q].values[:2] for q in queries] + ([np.asarray(cc[target])[:2]] if target in cc else []))
         ax.legend(fontsize=9, loc="upper left", frameon=True, framealpha=0.9, markerscale=0.8, handletextpad=0.4, borderpad=0.4)
         ax.set_title(title, fontsize=14, fontweight="bold", loc="left")
         ax.set_xlabel(xl, fontsize=11)
@@ -8593,7 +8647,7 @@ def chemo_texts(ctx, res, tS1, queries, rb):
     L = [f"Genome-derived chemotaxonomic placement of {('strain ' + ql) if q0 else 'the strains studied'} among {res['n_ref']} "
          f"type strains of {len(res['genera'])} genera. (A) PCA ordination of standardised chemotaxonomic gene counts; ellipses, "
          f"95% confidence ellipses per genus; PC1 and PC2 explain {100 * res['pc1']:.1f}% and {100 * res['pc2']:.1f}% of the "
-         f"variance. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
+         f"variance; the axes are scaled to the bulk of the strains, and strains beyond them are shown as triangles at the edge. (B) PCoA ordination of Bray–Curtis dissimilarities computed from raw gene counts; PCoA1 and PCoA2 explain "
          f"{100 * res['pco1']:.1f}% and {100 * res['pco2']:.1f}% of the variance. (C) Euclidean distance to the genus centroids in "
          f"K-dimensional PCA space (K = {res['K']}, {100 * res['cumK']:.1f}% of the variance); grey squares, mean within-genus "
          f"distances (± SD). (D) Euclidean distance across numbers of principal components; dashed line, K = {res['K']}. (E) Ward "
@@ -9487,6 +9541,25 @@ def antismash_results(ctx):
     return out
 
 
+# couleurs bien distinctes (palette Glasbey category10, colorcet) : un type = une couleur ; au-delà, hachures en plus
+DISTINCT_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+                   "#3a0183", "#004301", "#0fffa9", "#5e0040", "#bcbcff", "#d8afa2", "#b80080", "#004e53", "#6b6500", "#7d0200",
+                   "#6126ff", "#ffff9a", "#574964", "#8cb894", "#94fcff", "#028268", "#91ff00", "#8300a0", "#ad8944", "#5b3400",
+                   "#ffc0f3", "#ff6f76", "#798cff", "#dd00ff", "#515646", "#00458a", "#ffbf60", "#ff018d", "#bec9cf", "#af98b5",
+                   "#b75700", "#027000", "#cd88ff", "#1dd646", "#c0ecc4", "#7a98b5", "#a56089", "#6f8957"]
+HATCHES = ["", "///", "...", "xxx", "\\\\\\"]
+
+
+def distinct_style(k):
+    """Couleur (et hachure au-delà de 40 types) unique pour l'élément k d'une légende."""
+    return DISTINCT_COLORS[k % len(DISTINCT_COLORS)], HATCHES[(k // len(DISTINCT_COLORS)) % len(HATCHES)]
+
+
+def presence_absence(M):
+    """Tableau + / − (présent / absent) à partir d'un tableau de comptes."""
+    return M.apply(lambda col: col.map(lambda v: "+" if pd.to_numeric(v, errors="coerce") > 0 else "−"))
+
+
 def antismash_tables(ctx, res, gt):
     """Tableau comparatif (nombre de régions par type et par souche), détail des régions et figure en barres empilées."""
     lab = dict(zip(gt["id"], gt["label"])) if len(gt) else {}
@@ -9506,19 +9579,26 @@ def antismash_tables(ctx, res, gt):
     C.loc["Total regions"] = tot.reindex(C.columns).fillna(0).astype(int)
     with pd.ExcelWriter(ctx.p("smash", "antiSMASH_comparison.xlsx")) as xw:
         C.rename(columns=lab).to_excel(xw, sheet_name="Regions per type")
+        presence_absence(C.drop(index="Total regions")).rename(columns=lab).to_excel(xw, sheet_name="Presence-absence")
         D_.drop(columns=["id"]).to_excel(xw, sheet_name="All regions", index=False)
         pd.DataFrame([{"Strain": lab.get(g, g), "antiSMASH version": r.get("version", ""), "Results": r.get("url", "")}
                       for g, r in res.items()]).to_excel(xw, sheet_name="Versions and links", index=False)
+    try:  # tableau présence / absence (+ / −) des types de BGC (D-66)
+        PA = presence_absence(C.drop(index="Total regions")).rename(columns=lab)
+        PA.index.name = "BGC type"
+        PA.to_excel(ctx.p("smash", "antiSMASH_presence_absence.xlsx"))
+    except Exception as e:
+        log.warning(f"[antiSMASH] tableau présence/absence : {e}")
     # figure : barres empilées par type de BGC
     try:
         types = [t for t in C.index if t != "Total regions"]
         cols = [c for c in C.columns]
         fig, ax = plt.subplots(figsize=(max(5.5, 0.9 * len(cols) + 3), 4.2))
         bottom = np.zeros(len(cols))
-        cmap = plt.get_cmap("tab20")
         for k, t in enumerate(types):
             vals = C.loc[t, cols].values.astype(float)
-            ax.bar(range(len(cols)), vals, bottom=bottom, color=cmap(k % 20), label=t, edgecolor="white", lw=0.5)
+            col_, hat_ = distinct_style(k)
+            ax.bar(range(len(cols)), vals, bottom=bottom, color=col_, hatch=hat_, label=t, edgecolor="white", lw=0.5)
             bottom += vals
         ax.set_xticks(range(len(cols)))
         names = []
@@ -9527,7 +9607,7 @@ def antismash_tables(ctx, res, gt):
             names.append(("$\\it{" + w[0][0] + ".\\ " + w[1] + "}$ " + " ".join(w[2:])) if len(w) >= 2 and w[1] != "sp." else lab.get(c, c))
         ax.set_xticklabels(names, rotation=35, ha="right", fontsize=8)
         ax.set_ylabel("Number of BGC regions", fontweight="bold")
-        ax.legend(fontsize=7, frameon=False, bbox_to_anchor=(1.01, 1), loc="upper left")
+        ax.legend(fontsize=7, frameon=False, bbox_to_anchor=(1.01, 1), loc="upper left", ncol=2 if len(types) > 22 else 1)
         for sp_ in ("top", "right"):
             ax.spines[sp_].set_visible(False)
         fig.tight_layout()
@@ -9928,10 +10008,14 @@ def step_cazy(ctx):
     with pd.ExcelWriter(ctx.p("cazy", "CAZymes_comparison.xlsx")) as xw:
         C.to_excel(xw, sheet_name="Classes")
         F.to_excel(xw, sheet_name="Families")
+        presence_absence(F).to_excel(xw, sheet_name="Presence-absence")
         pd.DataFrame({"Note": [f"run_dbcan (dbCAN) with {', '.join(meth)}; a gene is counted as a CAZyme when at least {need} "
                                "method(s) agree (Recommend Results). GH, glycoside hydrolases; GT, glycosyltransferases; PL, "
                                "polysaccharide lyases; CE, carbohydrate esterases; AA, auxiliary activities; CBM, "
                                "carbohydrate-binding modules (a multi-domain gene is counted in each family)."]}).to_excel(xw, sheet_name="README", index=False)
+    PA = presence_absence(F)   # présence / absence (+ / −) de chaque famille (D-67)
+    PA.index.name = "CAZyme family"
+    PA.to_excel(ctx.p("cazy", "CAZymes_presence_absence.xlsx"))
     C.to_csv(ctx.p("cazy", "CAZymes_classes.tsv"), sep="\t")
     F.to_csv(ctx.p("cazy", "CAZymes_families.tsv"), sep="\t")
     json.dump({"methods": meth, "min_tools": need, "ids": list(fam_counts)}, open(ctx.p("cazy", "cazy.json"), "w"), indent=1)
@@ -10320,7 +10404,8 @@ def main():
     sigchf = ctx.p("infos", ".signature_chemotax")
     sigch = json.dumps([str(ctx.cfg.get("chemotax_genera", "")), str(ctx.cfg.get("chemotax_variance", 0.8)),
                         sorted(f"{f.name}:{f.stat().st_size}" for f in user_annotation_files(ctx)),
-                        sorted(f"{f.name}:{f.stat().st_size}" for _, _, f in chemo_ref_annotation_files(ctx)), user_signature(ctx)])
+                        sorted(f"{f.name}:{f.stat().st_size}" for _, _, f in chemo_ref_annotation_files(ctx)), user_signature(ctx),
+                        "ec:" + str(ctx.cfg.get("chemotax_extra_ec", False)).lower()])
     if sigch != (sigchf.read_text() if sigchf.exists() else sigch) and ctx.is_done("chemotax"):
         log.info("[Chimio] Genres voisins ou annotations modifiés : chimiotaxonomie refaite")
         ctx.done_flag("chemotax").unlink(missing_ok=True)
