@@ -73,6 +73,7 @@ export default function NewAnalysis() {
   const [chemoAuto, setChemoAuto] = useState(false);
   const [chemoAutoN, setChemoAutoN] = useState("20");
   const [refAnnots, setRefAnnots] = useState<{ species: string; file: File }[]>([]);
+  const [refMatrix, setRefMatrix] = useState<File | null>(null);
   const [newRefSp, setNewRefSp] = useState("");
   const manualGenera = chemoRows.filter((r) => r.genus.trim())
     .map((r) => `${r.genus.trim()}${/^\d+$/.test(r.n.trim()) && Number(r.n) > 0 ? ` (n=${Number(r.n)})` : ""}`).join(", ");
@@ -132,6 +133,11 @@ export default function NewAnalysis() {
     try {
       const uploaded = [];
       if (genomes.filter((g) => g.role === "outgroup").length > 1) throw new Error("Un seul groupe externe (outgroup) possible.");
+      if (refMatrix) {
+        const ext = (refMatrix.name.match(/\.(xlsx|xls|csv|tsv|txt)$/i)?.[1] ?? "xlsx").toLowerCase();
+        const up = await uploadFile(refMatrix, "genome", () => {});
+        uploaded.push({ ...up, name: `REFMATRIX__${refMatrix.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9]+/g, "_")}.${ext}` });
+      }
       for (const ra of refAnnots) {
         const ext = (ra.file.name.match(/\.(tsv|csv|txt|xlsx|xls|gff|gff3)$/i)?.[1] ?? "tsv").toLowerCase();
         const up = await uploadFile(ra.file, "genome", () => {});
@@ -774,6 +780,22 @@ export default function NewAnalysis() {
                   ))}
                 </ul>
               )}
+            </div>
+            <div className="mt-3 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+              <div className="text-sm font-medium text-slate-700">Matrice de référence (facultatif)</div>
+              <p className="hint mt-0.5">Pour refaire exactement une étude précédente : déposez sa matrice (format du Dataset S1 : colonnes
+                « Pathway name », « Pathway ID », « EC number », puis une colonne par souche). Ses souches nommées « Genre espèce » deviennent
+                le jeu de référence, à la place de la sélection automatique dans BV-BRC (les genres voisins ci-dessus ne sont alors pas
+                utilisés). Votre souche vient de son annotation BV-BRC ; sans annotation, les autres colonnes de la matrice (par ex. « H148 ») sont utilisées.</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <label className="btn-secondary cursor-pointer">
+                  {refMatrix ? "Changer de fichier…" : "Choisir la matrice…"}
+                  <input type="file" className="hidden" accept=".xlsx,.xls,.csv,.tsv,.txt"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) setRefMatrix(f); e.target.value = ""; }} />
+                </label>
+                {refMatrix && <span className="text-xs text-slate-600">{refMatrix.name}
+                  {!busy && <button type="button" className="ml-2 text-slate-400 hover:text-rose-600" onClick={() => setRefMatrix(null)}>✕</button>}</span>}
+              </div>
             </div>
             <p className="hint mt-1">n = nombre maximal d&apos;espèces (souches types) du genre à inclure ; vide = toutes celles qui ont un génome annoté (40 au plus). Si le genre en a plus, on garde les génomes de meilleure qualité (CheckM). Vous pouvez aussi indiquer ici le genre de votre souche pour limiter son nombre d&apos;espèces.</p>
             <p className="hint mt-1">Le genre étudié est ajouté automatiquement. Pour vos souches, joignez leur annotation BV-BRC (bouton « + Annotation BV-BRC »). Laisser vide pour ne pas faire cette analyse.</p>
