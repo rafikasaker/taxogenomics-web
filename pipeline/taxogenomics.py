@@ -4187,8 +4187,11 @@ TABLE1_SUB = ["Species", "Accession number", "Length (bp)", "Assembly accession"
 TABLE1_W = [7.0, 1.9, 1.4, 2.9, 1.2, 2.1, 1.1, 1.2, 1.2, 2.1, 2.3]
 
 
-def table4_block(D, focal, others, og):
-    """Tableau 4 : dDDH (d4), ANI et AAI entre la/les souche(s) focale(s) et les souches types."""
+def table4_block(D, focal, others, og, focal_rows=False):
+    """Tableau 4 : dDDH (d4), ANI et AAI entre la/les souche(s) focale(s) et les souches types.
+    focal_rows : les souches focales sont aussi en lignes (reclassement : valeurs entre les espèces à reclasser, D-73)."""
+    if focal_rows:
+        others = list(focal) + [o for o in others if o not in focal]
     C = D.get("caai")
     has_c = C is not None and any(f in C.index for f in focal)
     k = 4 if has_c else 3
@@ -4472,10 +4475,10 @@ def table_plan(ctx, D, rb=None):
     t1 = (TABLE1_TOP, TABLE1_SUB, table1_rows(ctx, D, order1))
     t4 = []
     if focal:
-        t4.append(table4_block(D, focal if mode != "reclass" else focal[:2], others[:nmax], D["og"]))
+        t4.append(table4_block(D, focal if mode != "reclass" else focal[:2], others[:nmax], D["og"], focal_rows=mode == "reclass"))
         if mode == "reclass" and len(focal) > 2:
             for k in range(2, len(focal), 2):
-                t4.append(table4_block(D, focal[k:k + 2], ranked_by_ani(D, focal[k:k + 2])[:nmax], D["og"]))
+                t4.append(table4_block(D, focal[k:k + 2], ranked_by_ani(D, focal[k:k + 2])[:nmax], D["og"], focal_rows=True))
     cmp_cols = (focal + others[:3]) if mode in ("novel", "member") else (focal or others[:4])
     t2 = traits_table(ctx, D, cmp_cols, TRAIT_ROWS_PHENO, rb, add_gc=True)
     pd_ = phys_table(ctx, D, cmp_cols, rb, only_diff=True, max_rows=int(ctx.cfg.get("table2_max_phys", 25)))
@@ -4506,7 +4509,8 @@ def table_captions(D, plan, ctx=None):
     elif mode == "reclass":
         c2 = f"Differential characteristics of the type strains of the species of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
-        c4 = f"Overall genome relatedness (dDDH, ANI, AAI{cx}; %) between the type strains studied and their closest relatives in the genus {genus}"
+        c4 = (f"Overall genome relatedness (dDDH, ANI, AAI{cx}; %) between the type strains studied and their closest relatives in "
+              f"the genus {genus}; the first rows give the values between the type strains proposed for reclassification")
     else:
         c2 = f"Characteristics of the type strains of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
