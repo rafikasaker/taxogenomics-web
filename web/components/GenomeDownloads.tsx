@@ -2,7 +2,7 @@
 // Téléchargement des génomes de l'analyse directement depuis NCBI (ils ne sont pas stockés sur le site), par lots de 20
 // (limite TYGS). Les FASTA sont renommés dans le navigateur : « Genre espèce SOUCHET (GCA_xxx).fasta ».
 import { useState } from "react";
-import { unzipSync, Zip, ZipPassThrough } from "fflate";
+import { gunzipSync, unzipSync, Zip, ZipPassThrough } from "fflate";
 
 type G = Record<string, string>;
 type Item = { acc: string; name: string };
@@ -36,6 +36,43 @@ export function ncbiZip(accs: string[], name: string) {
   return `https://api.ncbi.nlm.nih.gov/datasets/v2/genome/accession/${accs.join(",")}/download?include_annotation_type=GENOME_FASTA&filename=${encodeURIComponent(name)}.zip`;
 }
 
+const pause = (ms: number) => new Promise((res) => setTimeout(res, ms));
+
+// 1) site FTP de NCBI (HTTPS, pas de limite de débit stricte) : .fna.gz ; 2) à défaut, API NCBI Datasets (.zip)
+async function fetchFasta(acc: string): Promise<Uint8Array> {
+  const m = acc.match(/^(GC[AF])_(\d{3})(\d{3})(\d{3})\.\d+$/);
+  const errs: string[] = [];
+  if (m) {
+    try {
+      const dir = `https://ftp.ncbi.nlm.nih.gov/genomes/all/${m[1]}/${m[2]}/${m[3]}/${m[4]}/`;
+      const lst = await fetch(dir);
+      if (!lst.ok) throw new Error(`FTP ${lst.status}`);
+      const sub = (await lst.text()).match(new RegExp(`${acc.replace(".", "\\.")}_[^/"<>]+(?=/)`))?.[0];
+      if (!sub) throw new Error("FTP : dossier introuvable");
+      const r = await fetch(`${dir}${sub}/${sub}_genomic.fna.gz`);
+      if (!r.ok) throw new Error(`FTP ${r.status}`);
+      return gunzipSync(new Uint8Array(await r.arrayBuffer()));
+    } catch (e: any) {
+      errs.push(e.message);
+    }
+  }
+  for (let essai = 0; essai < 3; essai++) {
+    try {
+      const r = await fetch(ncbiZip([acc], acc));
+      if (r.status === 429) throw new Error("API 429");
+      if (!r.ok) throw new Error(`API ${r.status}`);
+      const files = unzipSync(new Uint8Array(await r.arrayBuffer()), { filter: (f) => /\.(fna|fa|fasta)$/i.test(f.name) });
+      const path = Object.keys(files)[0];
+      if (path) return files[path];
+      throw new Error("API : pas de FASTA");
+    } catch (e: any) {
+      errs.push(e.message);
+      await pause(1500 * (essai + 1));
+    }
+  }
+  throw new Error(errs.join(" ; "));
+}
+
 function save(parts: Uint8Array[], name: string, type: string) {
   const url = URL.createObjectURL(new Blob(parts as BlobPart[], { type }));
   const a = document.createElement("a");
@@ -51,16 +88,18 @@ export default function GenomeDownloads({ genomes, compact = false }: { genomes?
   const lots = genomeLots(genomes);
   const [busy, setBusy] = useState<number | null>(null);
   const [msg, setMsg] = useState("");
+  const [retry, setRetry] = useState<{ k: number; items: Item[] } | null>(null);
   if (!lots.length) return null;
   const n = lots.reduce((s, l) => s + l.length, 0);
 
   // Un génome à la fois (petites archives NCBI), écrit au fur et à mesure dans un .zip sans compression :
   // jamais tout le lot en mémoire d'un bloc (un lot de 20 génomes dépassait la mémoire du navigateur).
-  async function download(k: number) {
+  async function download(k: number, only?: Item[]) {
     setBusy(k);
-    const lot = lots[k];
+    const lot = only ?? lots[k];
     const chunks: Uint8Array[] = [];
     const missing: string[] = [];
+    const reasons: Record<string, string> = {};
     let single: [string, Uint8Array] | null = null;
     let zipErr: Error | null = null;
     const zip = new Zip((err, data) => { if (err) zipErr = err; else chunks.push(data); });
@@ -69,19 +108,12 @@ export default function GenomeDownloads({ genomes, compact = false }: { genomes?
         const it = lot[i];
         setMsg(`Génome ${i + 1}/${lot.length} : ${it.name}`);
         let fna: Uint8Array | null = null;
-        for (let essai = 0; essai < 2 && !fna; essai++) {
-          try {
-            const r = await fetch(ncbiZip([it.acc], it.acc));
-            if (!r.ok) throw new Error(String(r.status));
-            const files = unzipSync(new Uint8Array(await r.arrayBuffer()), {
-              filter: (f) => /\.(fna|fa|fasta)$/i.test(f.name),
-            });
-            const path = Object.keys(files)[0];
-            fna = path ? files[path] : null;
-          } catch {
-            await new Promise((res) => setTimeout(res, 1500));
-          }
+        try {
+          fna = await fetchFasta(it.acc);
+        } catch (e: any) {
+          reasons[it.acc] = e.message;
         }
+        await pause(250);
         if (!fna) { missing.push(it.acc); continue; }
         if (lot.length === 1) { single = [it.name, fna]; break; }
         const f = new ZipPassThrough(it.name);
@@ -94,9 +126,11 @@ export default function GenomeDownloads({ genomes, compact = false }: { genomes?
         zip.end();
         if (zipErr) throw zipErr;
         if (missing.length === lot.length) throw new Error("aucun génome reçu de NCBI");
-        save(chunks, `Genomes_FASTA_lot_${k + 1}.zip`, "application/zip");
+        save(chunks, `Genomes_FASTA_lot_${k + 1}${only ? "_complement" : ""}.zip`, "application/zip");
       }
-      setMsg(missing.length ? `Non reçus de NCBI : ${missing.join(", ")} (réessayez ou utilisez le lien brut)` : "");
+      setRetry(missing.length ? { k, items: lot.filter((x) => missing.includes(x.acc)) } : null);
+      setMsg(missing.length ? `${lot.length - missing.length}/${lot.length} génomes reçus. Non reçus : `
+        + missing.map((a) => `${a} (${reasons[a] ?? "?"})`).join(", ") : `${lot.length} génomes téléchargés.`);
     } catch (e: any) {
       setMsg(`Échec (${e.message}) : utilisez le lien NCBI brut.`);
     } finally {
@@ -122,6 +156,11 @@ export default function GenomeDownloads({ genomes, compact = false }: { genomes?
         ))}
       </div>
       {msg && <p className="mt-1.5 text-xs text-slate-600">{msg}</p>}
+      {retry && busy === null && (
+        <button className="btn-ghost mt-1 text-xs" onClick={() => download(retry.k, retry.items)}>
+          ↻ Réessayer les {retry.items.length} génome(s) manquant(s) (.zip complémentaire)
+        </button>
+      )}
     </div>
   );
 }
