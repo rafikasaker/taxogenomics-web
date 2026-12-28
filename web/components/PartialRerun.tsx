@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { uploadFile } from "@/lib/upload";
 
 // Relance partielle : refaire seulement certaines analyses d'une analyse terminée, avec des réglages modifiés si besoin.
 const CHOICES: { key: string; label: string; hint: string }[] = [
@@ -29,6 +30,9 @@ export default function PartialRerun({ id, options, onDone }: { id: string; opti
     exclude_genomes: (options.exclude_genomes ?? []).join("\n"),
   });
   const [busy, setBusy] = useState(false);
+  const [matrix, setMatrix] = useState<File | null>(null);
+  const [annots, setAnnots] = useState<{ species: string; file: File }[]>([]);
+  const [newSp, setNewSp] = useState("");
   const [err, setErr] = useState("");
   const set = (k: string, v: any) => setO((x) => ({ ...x, [k]: v }));
   const toggle = (k: string) => setSteps((s) => (s.includes(k) ? s.filter((x) => x !== k) : [...s, k]));
@@ -44,8 +48,21 @@ export default function PartialRerun({ id, options, onDone }: { id: string; opti
     setBusy(true); setErr("");
     try {
       const options = { ...o, exclude_genomes: String(o.exclude_genomes).split(/[\n;,]+/).map((s) => s.trim()).filter(Boolean) };
+      const add_files: { path: string; name: string }[] = [];
+      const clean = (n: string) => n.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9]+/g, "_");
+      const ext = (n: string, def: string) => (n.match(/\.([A-Za-z0-9]+)$/)?.[1] ?? def).toLowerCase();
+      if (steps.includes("chemotax")) {
+        if (matrix) {
+          const up = await uploadFile(matrix, "genome");
+          add_files.push({ path: up.path, name: `REFMATRIX__${clean(matrix.name)}.${ext(matrix.name, "xlsx")}` });
+        }
+        for (const a of annots) {
+          const up = await uploadFile(a.file, "genome");
+          add_files.push({ path: up.path, name: `REFANNOT__${clean(a.species)}.${ext(a.file.name, "tsv")}` });
+        }
+      }
       const r = await fetch(`/api/analyses/${id}/rerun`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ steps, options }) });
+        body: JSON.stringify({ steps, options, add_files }) });
       const js = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(js.error ?? "Erreur");
       onDone();
@@ -93,6 +110,37 @@ export default function PartialRerun({ id, options, onDone }: { id: string; opti
             <textarea className="input min-h-[60px]" placeholder="Un par ligne : nom d'espèce ou numéro GCA" value={o.exclude_genomes}
               onChange={(e) => set("exclude_genomes", e.target.value)} />
             <p className="hint mt-1">Les génomes écartés à la main ne sont retirés que si « ANI / AAI » est aussi refait.</p>
+          </div>
+        )}
+        {has("chemotax") && (
+          <div className="rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+            <div className="mb-1 text-sm font-semibold">Chimiotaxonomie : références</div>
+            <p className="hint">Matrice de référence (format du Dataset S1) : ses souches « Genre espèce » remplacent la sélection automatique
+              dans BV-BRC, pour refaire exactement une étude précédente.</p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <label className="btn-secondary cursor-pointer text-xs">
+                {matrix ? "Changer de matrice…" : "Choisir la matrice…"}
+                <input type="file" className="hidden" accept=".xlsx,.xls,.csv,.tsv,.txt"
+                  onChange={(e) => { const f = e.target.files?.[0]; if (f) setMatrix(f); e.target.value = ""; }} />
+              </label>
+              {matrix && <span className="text-xs text-slate-600">{matrix.name}
+                <button type="button" className="ml-2 text-slate-400 hover:text-rose-600" onClick={() => setMatrix(null)}>✕</button></span>}
+            </div>
+            <p className="hint mt-3">Souche de référence absente de BV-BRC (par ex. Actinopolyspora sabaoui H202ᵀ) : espèce + fichier d&apos;annotation.</p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <input className="input min-w-48 flex-1" placeholder="Espèce, ex. Actinopolyspora sabaoui" value={newSp} onChange={(e) => setNewSp(e.target.value)} />
+              <label className={`btn-secondary cursor-pointer text-xs ${/^[A-Z][a-z]+ [a-z]/.test(newSp.trim()) ? "" : "pointer-events-none opacity-50"}`}>
+                Choisir le fichier…
+                <input type="file" className="hidden" accept=".tsv,.csv,.txt,.xlsx,.xls,.gff,.gff3"
+                  onChange={(e) => { const f = e.target.files?.[0]; if (f) { setAnnots((l) => [...l, { species: newSp.trim(), file: f }]); setNewSp(""); } e.target.value = ""; }} />
+              </label>
+            </div>
+            {annots.length > 0 && (
+              <ul className="mt-1.5 text-xs text-slate-600">
+                {annots.map((a, i) => <li key={i}><i>{a.species}</i> — {a.file.name}
+                  <button type="button" className="ml-2 text-slate-400 hover:text-rose-600" onClick={() => setAnnots((l) => l.filter((_, j) => j !== i))}>✕</button></li>)}
+              </ul>
+            )}
           </div>
         )}
         {(has("ani") || has("figures") || has("coretree")) && (
