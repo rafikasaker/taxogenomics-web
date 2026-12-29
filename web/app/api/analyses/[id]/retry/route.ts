@@ -13,7 +13,7 @@ export async function POST(_: Request, { params }: { params: Promise<{ id: strin
   // si l'échec a eu lieu pendant l'intégration TYGS, on ne refait que cette partie
   const status = (data.tygs_url || data.tygs_file) && data.results ? "tygs_queued" : "queued";
   const { error } = await db().from("taxo_analyses")
-    .update({ status, error: null, step: null, steps_done: status === "queued" ? [] : undefined, log: "" })
+    .update({ status, started_at: new Date().toISOString(), finished_at: null, error: null, step: null, steps_done: status === "queued" ? [] : undefined, log: "" })
     .eq("id", id);
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   return NextResponse.json({ ok: true });
