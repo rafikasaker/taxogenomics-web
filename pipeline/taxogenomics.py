@@ -557,6 +557,21 @@ def pick_best(cands):
     return best
 
 
+def _norm_strain(x):
+    return re.sub(r"[^A-Z0-9]", "", str(x).upper().replace("ᵀ", "").rstrip("T") if str(x).upper().endswith("T") and
+                  re.search(r"\dT$", str(x).upper()) else str(x).upper())
+
+
+def type_strain_ok(c, lpsn_types):
+    """Souche type seulement (D-79) : assemblage marqué « type material » par NCBI (y compris celui d'un synonyme
+    homotypique, même souche), ou dont la souche porte l'un des numéros de collection de la souche type donnés par le LPSN."""
+    if str(c.get("type_label", "")).startswith("TYPE_MATERIAL"):
+        return "ncbi"
+    des = {_norm_strain(t) for t in re.split(r"[;,=]", str(lpsn_types or "")) if len(_norm_strain(t)) >= 3}
+    names = {_norm_strain(t) for t in re.split(r"[;,=/]", str(c.get("strain", ""))) if t.strip()}
+    return "lpsn" if des & names else ""
+
+
 def prefer_source(ctx, b):
     """assembly_source : genbank (GCA, défaut) | refseq (GCF si l'assemblage existe dans RefSeq)."""
     src = str(ctx.cfg.get("assembly_source", "genbank")).lower()
@@ -1119,13 +1134,33 @@ def step_genomes(ctx):
         reports += [summarise_report(r) for r in ncbi_type_reports(ctx, g)]
     allrep = pd.DataFrame(reports)
     allrep.to_csv(ctx.p("infos", "NCBI_tous_assemblages_type.tsv"), sep="\t", index=False)
-    rows, missing = [], []
+    rows, missing, miss_why = [], [], []
     for _, s in sp.iterrows():
-        cands = [r for r in reports if r["species_ncbi"] == s["species"]]
+        allc = [r for r in reports if r["species_ncbi"] == s["species"]]
+        cands = [r for r in allc if type_strain_ok(r, s.get("type_strains", ""))]
+        if not cands:
+            # nom absent de la recherche par genre (génome classé par NCBI sous un synonyme, ex. Entomohabitans teleogrylli
+            # pour Erwinia teleogrylli) : recherche par le nom de l'espèce, que NCBI résout vers le bon taxon
+            try:
+                extra = [summarise_report(r) for r in ncbi_type_reports(ctx, s["species"])]
+            except Exception:
+                extra = []
+            extra = [r for r in extra if r["assembly"] not in {x["assembly"] for x in allc}]
+            if extra:
+                allc += extra
+                cands = [r for r in extra if type_strain_ok(r, s.get("type_strains", ""))]
+                if cands:
+                    log.info(f"  {s['species']} : génome trouvé sous le nom NCBI « {cands[0]['organism_ncbi']} »")
         if not cands:
             missing.append(s["species"])
+            miss_why.append(f"{len(allc)} genome(s) in NCBI, none from the type strain" if allc else "no genome in NCBI")
+            if allc:
+                log.warning(f"  {s['species']} : {len(allc)} génome(s) chez NCBI mais aucun de la souche type "
+                            f"({s.get('type_strains', '')}) : espèce sans génome de souche type")
             continue
         b = prefer_source(ctx, pick_best(cands))
+        if type_strain_ok(b, s.get("type_strains", "")) == "lpsn":
+            b["selection"] = str(b.get("selection", "")) + "; type strain identified by its culture-collection number (LPSN), not flagged by NCBI"
         if len(cands) > 1:
             log.info(f"  {s['species']} : {b['assembly']} retenu parmi {len(cands)} assemblages ({b.get('selection', '')})")
         b.update({"species": s["species"], "authority": s["authority"], "year": s["year"],
@@ -1183,8 +1218,8 @@ def step_genomes(ctx):
                         df.at[i, k] = v
     log.info(f"[NCBI] {len(df[df.role == 'ingroup'])} espèces avec génome de souche type ; "
              f"{len(missing)} sans génome")
-    pd.Series(missing, name="espece_sans_genome_type").to_csv(ctx.p("infos", "especes_sans_genome.tsv"),
-                                                              sep="\t", index=False)
+    pd.DataFrame({"espece_sans_genome_type": missing, "raison": miss_why}).to_csv(
+        ctx.p("infos", "especes_sans_genome.tsv"), sep="\t", index=False)
     ok = []
     for i, r in df.iterrows():
         f = genome_target(ctx, r["id"], r["assembly"])
