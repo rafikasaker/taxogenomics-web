@@ -96,6 +96,10 @@ function Verdict({ r }: { r: Record<string, string> }) {
   );
 }
 
+function when(d: string) {
+  return new Date(d).toLocaleString("fr-FR", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
+}
+
 export default function AnalysisView({ initial }: { initial: Analysis }) {
   const router = useRouter();
   const [a, setA] = useState<Analysis>(initial);
@@ -193,6 +197,12 @@ export default function AnalysisView({ initial }: { initial: Analysis }) {
             <StatusBadge status={a.status} />
             <a href={a.lpsn_url} target="_blank" className="underline decoration-dotted hover:text-teal-700">page LPSN</a>
             {a.user_genomes?.length > 0 && <span>+ {a.user_genomes.length} génome(s) personnel(s)</span>}
+          </div>
+          <div className="mt-1 text-xs text-slate-500">
+            Créée le {when(a.created_at)}
+            {a.started_at && new Date(a.started_at).getTime() - new Date(a.created_at).getTime() > 5 * 60 * 1000 &&
+              <> · relancée le {when(a.started_at)}</>}
+            {a.finished_at && a.started_at && a.finished_at > a.started_at && <> · terminée le {when(a.finished_at)}</>}
           </div>
         </div>
         <div className="flex gap-2">
