@@ -17,12 +17,18 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ t
   const showAll = user.isAdmin && (await searchParams).tout === "1";
   let q = db()
     .from("taxo_analyses")
-    .select("id,created_at,title,lpsn_url,status,step,results->paires,results->interpretation,user_genomes,user_email")
+    .select("id,created_at,started_at,finished_at,title,lpsn_url,status,step,results->paires,results->interpretation,user_genomes,user_email")
     .order("created_at", { ascending: false })
     .limit(200);
   if (!showAll) q = q.eq("user_id", user.id);
   const { data, error } = await q;
-  const rows = (data ?? []) as unknown as (Analysis & { paires?: unknown[]; interpretation?: unknown[]; user_email?: string | null })[];
+  const last = (r: { created_at: string; started_at?: string | null }) =>
+    r.started_at && r.started_at > r.created_at ? r.started_at : r.created_at;
+  // tri par dernière exécution : une analyse relancée remonte en tête de liste
+  const rows = ((data ?? []) as unknown as (Analysis & { paires?: unknown[]; interpretation?: unknown[]; user_email?: string | null })[])
+    .sort((x, y) => (last(x) < last(y) ? 1 : -1));
+  const relaunched = (r: { created_at: string; started_at?: string | null }) =>
+    !!r.started_at && new Date(r.started_at).getTime() - new Date(r.created_at).getTime() > 5 * 60 * 1000;
   return (
     <div>
       <section className="mb-8 overflow-hidden rounded-3xl bg-gradient-to-br from-teal-800 via-teal-700 to-cyan-700 px-8 py-10 text-white shadow-lg">
@@ -64,7 +70,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ t
                     )}
                   </div>
                   <div className="mt-1 text-xs text-slate-500">
-                    {fmt(r.created_at)}
+                    {relaunched(r) ? <>Relancée le {fmt(r.started_at!)} <span className="text-slate-400">· créée le {fmt(r.created_at)}</span></> : fmt(r.created_at)}
                     {showAll && <span className="ml-2 text-slate-400">· {r.user_email ?? "ancienne analyse (sans propriétaire)"}</span>}
                   </div>
                 </div>
