@@ -41,7 +41,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   ug = [...ug.filter((g) => !add.some((f: { name: string }) => f.name === g.name)), ...add.map((f: { path: string; name: string }) => ({ path: f.path, name: f.name }))];
   if (body.remove_matrix) ug = ug.filter((g) => !g.name.startsWith("REFMATRIX__"));
   const { error } = await db().from("taxo_analyses")
-    .update({ status: "tygs_queued", options, error: null, step: null, log: "", user_genomes: ug })
+    .update({ status: "tygs_queued", started_at: new Date().toISOString(), finished_at: null, options, error: null, step: null, log: "", user_genomes: ug })
     .eq("id", id);
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   return NextResponse.json({ ok: true });
