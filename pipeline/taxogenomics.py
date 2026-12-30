@@ -899,6 +899,27 @@ def fetch_user_accession_strains(ctx):
                 log.warning(f"[Mes génomes] {a16} : séquence introuvable sur NCBI — vérifiez le numéro")
 
 
+DEP16_MIN_TREE = 1000   # séquence 16S déposée partielle acceptée dans les arbres (souche type sans mieux)
+
+
+def user_non_type_strain(g, sp_tab):
+    """Génome personnel nommé d'après une espèce décrite (LPSN) mais d'une autre souche que la souche type
+    (ex. « Erwinia papayae CFBP 6529 ») : raison à afficher, sinon chaîne vide (D-83)."""
+    if g.get("role") != "user" or sp_tab is None or not len(sp_tab):
+        return ""
+    words = re.sub(r"\(GC[AF]_[\d.]+\)", "", str(g.get("species") or g.get("label") or "")).split()
+    if len(words) < 3 or words[1] in ("sp.", "sp", "spp."):
+        return ""
+    sp_name = " ".join(words[:2])
+    row = sp_tab[sp_tab["species"] == sp_name]
+    if not len(row):
+        return ""
+    strain = " ".join(words[2:])
+    if type_strain_ok({"strain": strain.rstrip("Tᵀ ").strip(), "type_label": ""}, row.iloc[0].get("type_strains", "")):
+        return ""
+    return f"not the type strain of {sp_name} (type strain: {str(row.iloc[0].get('type_strains', '')).split(';')[0].strip()}); excluded from the 16S rRNA gene trees"
+
+
 def add_user_genomes(ctx):
     """Ajoute au jeu de données les génomes déposés par l'utilisateur dans mes_genomes/."""
     files = user_genome_files(ctx)
@@ -1040,11 +1061,14 @@ def not_included_table(ctx):
         miss = pd.read_csv(f, sep="\t", dtype=str).fillna("")
         col = miss.columns[0] if len(miss.columns) else None
         ts = dict(zip(sp["species"], sp.get("type_strains", pd.Series([""] * len(sp))))) if len(sp) else {}
+        why = dict(zip(miss[col], miss["raison"])) if col and "raison" in miss.columns else {}
         for s_ in (miss[col] if col else []):
             if s_:
+                w_ = why.get(s_, "")
                 rows.append({"Species": s_, "Type strain": str(ts.get(s_, "")).split(";")[0].strip(), "Assembly": "—",
                              "Reason": "No genome assembly of the type strain available in NCBI",
-                             "Detail": "only the 16S rRNA gene sequence was used (16S trees and similarity)"})
+                             "Detail": (w_ + "; " if "none from the type strain" in w_ else "")
+                                       + "only the 16S rRNA gene sequence was used (16S trees and similarity)"})
     ex = excluded_load(ctx)
     for _, r in ex.iterrows():
         rows.append({"Species": r["species"], "Type strain": strain_T(r.get("strain", "")), "Assembly": r.get("assembly", ""),
@@ -1699,15 +1723,27 @@ def step_rrna16s(ctx):
     # priorité : Sanger (vos souches) > séquence déposée NCBI (souches types) > copie extraite du génome
     aset = ctx.genome_table()
     report = []
+    sp_tab = ctx.species_table()
     with open(ctx.p("rrna", "16S_jeu_arbres.fasta"), "w") as fo:
         for _, g in aset.iterrows():
             dep = seqs.get(g["acc_16S"])
+            nt = user_non_type_strain(g, sp_tab)
+            if nt:   # souche non type d'une espèce décrite : hors des arbres 16S (souches types seulement, D-83)
+                report.append({"Strain": g["label"], "Role": g["role"], "16S source used for trees": "none (excluded from 16S trees)",
+                               "Accession / origin": "", "Length (bp)": "", "Note": nt})
+                log.warning(f"[16S] {g['label']} : {nt}")
+                continue
+            cps = list(SeqIO.parse(ext_dir / f"{g['id']}_16S.fasta", "fasta")) if (ext_dir / f"{g['id']}_16S.fasta").exists() else []
+            frec = ext_dir / f"{g['id']}_16S_reconstructed.fasta"
+            if frec.exists():
+                cps += list(SeqIO.parse(frec, "fasta"))
+            best_gen = max((len(c.seq) for c in cps), default=0)
             if g["id"] in sanger:
                 s, src, kind = sanger[g["id"]].seq, "Sanger sequence (this study)", "Sanger"
-            elif dep is not None and len(dep.seq) >= 1200:
+            elif dep is not None and (len(dep.seq) >= 1200 or (len(dep.seq) >= DEP16_MIN_TREE and len(dep.seq) >= best_gen)):
+                # séquence déposée de la souche type, même partielle, dès qu'elle est plus longue que ce que donne le génome (D-82)
                 s, src, kind = dep.seq, g["acc_16S"], "GenBank deposited sequence"
             else:
-                cps = list(SeqIO.parse(ext_dir / f"{g['id']}_16S.fasta", "fasta")) if (ext_dir / f"{g['id']}_16S.fasta").exists() else []
                 if not cps:
                     log.warning(f"  pas de 16S pour {g['species']}")
                     report.append({"Strain": g["label"], "Role": g["role"], "16S source used for trees": "none (excluded from 16S trees)",
@@ -1716,9 +1752,12 @@ def step_rrna16s(ctx):
                 c = max(cps, key=lambda x: len(x.seq))
                 s, src, kind = c.seq, f"{g['assembly']} (genome)", "Extracted from the genome assembly (barrnap)"
             note = ""
+            if kind == "GenBank deposited sequence" and len(s) < 1200:
+                note = f"partial deposited sequence ({len(s)} bp), longer than the 16S copies of the genome ({best_gen} bp)"
             if kind.startswith("Extracted"):
                 note = ("no Sanger sequence supplied: 16S extracted from the genome" if g["role"] == "user" else
-                        (f"deposited sequence {g['acc_16S']} too short or unavailable" if g["acc_16S"] else "no deposited 16S sequence"))
+                        (f"deposited sequence {g['acc_16S']} ({len(dep.seq)} bp) shorter than the genome copy" if dep is not None
+                         else f"deposited sequence {g['acc_16S']} not retrieved from GenBank" if g["acc_16S"] else "no deposited 16S sequence"))
                 log.warning(f"[16S] {g['label']} : 16S extrait du génome ({note})")
             report.append({"Strain": g["label"], "Role": g["role"], "16S source used for trees": kind,
                            "Accession / origin": src, "Length (bp)": len(s), "Note": note})
@@ -1726,7 +1765,7 @@ def step_rrna16s(ctx):
         # espèces sans génome de souche type : dans les arbres 16S avec leur séquence déposée
         for _, g in species16_only(ctx).iterrows():
             dep = seqs.get(g.get("acc_16S", ""))
-            if dep is None or len(dep.seq) < 1200 or g["id"] in set(aset["id"]):
+            if dep is None or len(dep.seq) < DEP16_MIN_TREE or g["id"] in set(aset["id"]):
                 continue
             report.append({"Strain": g["label"], "Role": "ingroup (no genome)", "16S source used for trees": "GenBank deposited sequence",
                            "Accession / origin": g["acc_16S"], "Length (bp)": len(dep.seq), "Note": "no type-strain genome in NCBI"})
@@ -1734,7 +1773,7 @@ def step_rrna16s(ctx):
         # espèces dont le génome a été écarté : elles restent dans les arbres 16S avec la séquence déposée
         for _, g in excluded_load(ctx).iterrows():
             dep = seqs.get(g.get("acc_16S", ""))
-            if dep is None or len(dep.seq) < 1200 or g["id"] in set(aset["id"]):
+            if dep is None or len(dep.seq) < DEP16_MIN_TREE or g["id"] in set(aset["id"]):
                 continue
             report.append({"Strain": g.get("label", g["species"]), "Role": "ingroup (genome excluded)",
                            "16S source used for trees": "GenBank deposited sequence", "Accession / origin": g["acc_16S"],
@@ -2995,18 +3034,18 @@ def ml16_texts(M, rb, v, bs_txt=None):
     mu = M.get("model_used") or ""
     auto = M["model"].lower() in ("auto", "mfp", "")
     if M["app"] == "raxml":
-        mt = (f"RAxML-NG v{v.get('RAxML-NG', '?')} {rb.cite('raxmlng')} under the {mu or M['model']} model"
+        mt = (f"RAxML-NG v{v.get('RAxML-NG', '?')} {rb.cite(*raxml_keys(v.get('RAxML-NG')))} under the {mu or M['model']} model"
               + (f" (selected by ModelFinder {rb.cite('modelfinder')})" if auto else "")
               + f", with {bs} non-parametric bootstrap replicates {rb.cite('felsenstein1985')}")
         sup = f"bootstrap percentages ({bs} replicates)"
-        cite = rb.cite('raxmlng', 'felsenstein1981')
+        cite = rb.cite(*raxml_keys(v.get('RAxML-NG')), 'felsenstein1981')
     elif M["app"] == "fasttree":
         mt = (f"FastTree v{v.get('FastTree', '?')} {rb.cite('fasttree2')} under the {'GTR' if 'JC' not in M['model'].upper() else 'Jukes–Cantor'}"
               f"+CAT model with a gamma correction (approximately maximum likelihood), with SH-like local supports")
         sup = "SH-like local support values"
         cite = rb.cite('fasttree2', 'felsenstein1981')
     else:
-        mt = (f"IQ-TREE v{v.get('IQ-TREE', '?')} {rb.cite('iqtree2')} under "
+        mt = (f"IQ-TREE v{v.get('IQ-TREE', '?')} {rb.cite(iq_key(v.get('IQ-TREE')))} under "
               + (f"the best-fit model selected by ModelFinder {rb.cite('modelfinder')}{(' (' + mu + ')') if mu else ''}" if auto
                  else f"the {M['model']} model"))
         if M["support"] == "bootstrap":
@@ -3016,7 +3055,7 @@ def ml16_texts(M, rb, v, bs_txt=None):
             mt += (f", with branch supports estimated from {bs} ultrafast bootstrap replicates {rb.cite('ufboot2')} and {bs} "
                    f"SH-aLRT replicates {rb.cite('shalrt')}")
             sup = f"SH-aLRT and ultrafast bootstrap supports (%, {bs} replicates)"
-        cite = rb.cite('iqtree2', 'felsenstein1981')
+        cite = rb.cite(iq_key(v.get('IQ-TREE')), 'felsenstein1981')
     return mt, sup, cite
 
 
@@ -3046,7 +3085,7 @@ def mp16_program_text(M, rb, v, bs):
 
 
 def iqtree_best_model(ctx, aln, wd, lg):
-    iq = which("iqtree2", "iqtree", "iqtree3")
+    iq = which("iqtree3", "iqtree", "iqtree2")
     pre = wd / "ModelFinder_only"
     run([iq, "-s", aln, "-m", "MF", "-T", "AUTO", "--threads-max", str(ctx.threads), "-pre", pre, "-redo"], log_file=lg, check=False)
     f = Path(str(pre) + ".iqtree")
@@ -3193,7 +3232,7 @@ def step_trees16s(ctx):
             if M["app"] != "iqtree":
                 log.warning(f"[16S] {TREE16_ML_APPS[M['app']]} introuvable : IQ-TREE utilisé")
                 M["app"] = "iqtree"
-            iq = which("iqtree2", "iqtree", "iqtree3")
+            iq = which("iqtree3", "iqtree", "iqtree2")
             m_ = "MFP" if auto else M["model"]
             sup_args = (["-B", bs, "-alrt", bs] if M["support"] != "bootstrap" else ["-b", str(min(int(bs), 1000))])
             log.info(f"[16S] Arbre ML (IQ-TREE, {'ModelFinder' if auto else m_}, "
@@ -3281,7 +3320,7 @@ def install_easycgtree(ctx):
     if not d.is_absolute():
         d = Path(__file__).resolve().parent / d
     if (d / "EasyCGTree.pl").exists() and (d / "HMM" / "bac120.hmm").exists():
-        return d
+        return easycgtree_latest_tools(ctx, d)
     log.info("[Core] Installation d'EasyCGTree v4.2 (GitHub)…")
     tmp = d.parent / "_easycgtree_src"
     if not tmp.exists():
@@ -3308,11 +3347,41 @@ def install_easycgtree(ctx):
         if not ok and sys_exe:
             exe.unlink(missing_ok=True)
             exe.symlink_to(sys_exe)
+    return easycgtree_latest_tools(ctx, d)
+
+
+def easycgtree_latest_tools(ctx, d):
+    """EasyCGTree appelle les programmes de son dossier bin (IQ-TREE 2.2.0, HMMER 3.0, MUSCLE 5.1, trimAl 1.4…) ; on les
+    remplace par les dernières versions de l'environnement, citées avec leur référence (D-86). Option
+    easycgtree_bundled_tools: true pour garder ceux d'origine."""
+    # IQ-TREE écrit son journal à côté de l'alignement (dossier _TEM) : EasyCGTree le cherche ailleurs à l'étape 8
+    pl = d / "EasyCGTree.pl"
+    if pl.exists():
+        src = pl.read_text(errors="replace")
+        old = 'open (INFO, "<$inputDir.$hmm.$num10.concatenation.fas.log") or die'
+        if old in src:
+            pl.write_text(src.replace(old, 'open (INFO, "<$TEMdir/$inputDir.$hmm.$num10.concatenation.fas.log") or '
+                                           + old))
+    if str(ctx.cfg.get("easycgtree_bundled_tools", False)).lower() in ("true", "1", "yes", "oui"):
+        return d
+    for tool, cands in {"iqtree2": ["iqtree3", "iqtree"], "hmmsearch": ["hmmsearch"], "hmmbuild": ["hmmbuild"],
+                        "muscle5": ["muscle"], "trimal": ["trimal"], "FastTreeMP": ["FastTreeMP", "FastTree"],
+                        "prodigal": ["prodigal"]}.items():
+        exe = d / "bin" / tool
+        sys_exe = which(*cands)
+        if not sys_exe or (exe.is_symlink() and os.path.realpath(exe) == os.path.realpath(sys_exe)):
+            continue
+        if exe.exists() and not exe.is_symlink():
+            bk = d / "bin" / f"{tool}.bundled"
+            if not bk.exists():
+                exe.rename(bk)
+        exe.unlink(missing_ok=True)
+        exe.symlink_to(sys_exe)
     return d
 
 
 CORE_APPROACH = {"sm": "supermatrix (concatenation)", "st": "supertree (ASTRAL)", "cs": "majority-rule consensus"}
-CORE_APP = {"fasttree": "FastTree2", "iqtree": "IQ-TREE 2"}
+CORE_APP = {"fasttree": "FastTree2", "iqtree": "IQ-TREE"}
 CORE_HMMS = ["bac120", "ubcg2", "ubcg1", "bac52", "rp1", "rp2", "essential", "uacg", "ar53", "ar122"]
 
 
@@ -3720,6 +3789,8 @@ METHOD_REFS = {
     "subspecies2014": ("Meier-Kolthoff JP, Hahnke RL, Petersen J, Scheuner C, Michael V, et al. Complete genome sequence of DSM 30083T, the type strain (U5/41T) of Escherichia coli, and a proposal for delineating subspecies in microbial taxonomy. Stand Genomic Sci 2014;9:2.", "10.1186/1944-3277-9-2"),
     "kuzmanovic2022": ("Kuzmanović N, Fagorzi C, Mengoni A, Lassalle F, diCenzo GC. Taxonomy of Rhizobiaceae revisited: proposal of a new framework for genus delimitation. Int J Syst Evol Microbiol 2022;72:005243.", "10.1099/ijsem.0.005243"),
     "du2022": ("Du Y, Liu X, Zhu M, et al. Genome-based analyses of the genus Acidovorax: proposal of the two novel genera Paracidovorax gen. nov., Paenacidovorax gen. nov. and the reclassification of Acidovorax antarcticus as Comamonas antarctica comb. nov. and emended description of the genus Acidovorax. Arch Microbiol 2023;205:42.", "10.1007/s00203-022-03379-7"),
+    "iqtree3": ("Wong TKF, Ly-Trong N, Ren H, Baños H, Roger AJ, Susko E, Bielow C, De Maio N, Goldman N, Hahn MW, Huttley G, Lanfear R, Minh BQ. IQ-TREE 3: phylogenomic inference software using complex evolutionary models. Mol Biol Evol 2026;msag117.", "10.1093/molbev/msag117"),
+    "raxmlng2": ("Kozlov OM, Togkousidis A, Stelz C, Höhler D, Wiegert J, Stamatakis A. RAxML-NG 2: automatic model selection, novel tree search heuristics, and fast branch support metrics. bioRxiv 2026; doi:10.64898/2026.09.09.750097.", "10.64898/2026.09.09.750097"),
     "raxmlng": ("Kozlov AM, Darriba D, Flouri T, Morel B, Stamatakis A. RAxML-NG: a fast, scalable and user-friendly tool for maximum likelihood phylogenetic inference. Bioinformatics 2019;35:4453–4455.", "10.1093/bioinformatics/btz305"),
     "jukes1969": ("Jukes TH, Cantor CR. Evolution of protein molecules. In: Munro HN (editor). Mammalian Protein Metabolism. New York: Academic Press; 1969. pp. 21–132.", "10.1016/B978-1-4832-3211-9.50009-7"),
     "antismash8": ("Blin K, Shaw S, Vader L, Szenei J, Reitz ZL, et al. antiSMASH 8.0: extended gene cluster detection capabilities and analyses of chemistry, enzymology, and regulation. Nucleic Acids Res 2025;53:W32–W38.", "10.1093/nar/gkaf334"),
@@ -3750,7 +3821,7 @@ METHOD_REFS = {
     "easycgtree": ("Zhang D-F, He W, Shao Z, Ahmed I, Zhang Y, et al. EasyCGTree: a pipeline for prokaryotic phylogenomic analysis based on core gene sets. BMC Bioinformatics 2023;24:390.", "10.1186/s12859-023-05527-2"),
     "gtdb_bac120": ("Parks DH, Chuvochina M, Waite DW, Rinke C, Skarshewski A, et al. A standardized bacterial taxonomy based on genome phylogeny substantially revises the tree of life. Nat Biotechnol 2018;36:996–1004.", "10.1038/nbt.4229"),
     "astral_w": ("Zhang C, Mirarab S. Weighting by gene tree uncertainty improves accuracy of quartet-based species trees. Mol Biol Evol 2022;39:msac215.", "10.1093/molbev/msac215"),
-    "phylip": ("Felsenstein J. PHYLIP (Phylogeny Inference Package) version 3.6. Distributed by the author. Seattle: Department of Genome Sciences, University of Washington; 2005.", "https://phylipweb.github.io/phylip/"),
+    "phylip": ("Felsenstein J. PHYLIP – Phylogeny Inference Package (version 3.2). Cladistics 1989;5:164–166.", "10.1111/j.1096-0031.1989.tb00562.x"),
     "ubcg": ("Na S-I, Kim YO, Yoon S-H, Ha S-M, Baek I, et al. UBCG: up-to-date bacterial core gene set and pipeline for phylogenomic tree reconstruction. J Microbiol 2018;56:280–285.", "10.1007/s12275-018-8014-6"),
     "prodigal": ("Hyatt D, Chen G-L, LoCascio PF, Land ML, Larimer FW, et al. Prodigal: prokaryotic gene recognition and translation initiation site identification. BMC Bioinformatics 2010;11:119.", "10.1186/1471-2105-11-119"),
     "hmmer": ("Eddy SR. Accelerated profile HMM searches. PLoS Comput Biol 2011;7:e1002195.", "10.1371/journal.pcbi.1002195"),
@@ -4678,6 +4749,32 @@ def step_tables(ctx):
 #  ÉTAPE 10 : manuscrit IJSEM (modèle MS_H202) + fichier des références des méthodes
 # =====================================================================
 
+def _major(vs):
+    m = re.match(r"\s*(\d+)", str(vs or ""))
+    return int(m.group(1)) if m else 0
+
+
+def iq_key(version):
+    """Référence d'IQ-TREE qui correspond à la version utilisée (D-86)."""
+    return "iqtree3" if _major(version) >= 3 else "iqtree2"
+
+
+def raxml_keys(version):
+    return ("raxmlng", "raxmlng2") if _major(version) >= 2 else ("raxmlng",)
+
+
+def easycgtree_versions(ctx):
+    """Versions des programmes fournis avec EasyCGTree (utilisés pour l'arbre du core génome, pas ceux de l'environnement)."""
+    d = Path(ctx.cfg.get("easycgtree_dir", "tools/EasyCGTree")).expanduser() / "bin"
+    out = {}
+    for name, cmd in (("IQ-TREE", ["iqtree2", "--version"]), ("Prodigal", ["prodigal", "-v"]), ("HMMER", ["hmmsearch", "-h"]),
+                      ("MUSCLE", ["muscle5", "-version"]), ("trimAl", ["trimal", "--version"]), ("FastTree", ["FastTreeMP"])):
+        b = d / cmd[0]
+        if b.exists():
+            out[name] = re.sub(r"\.(linux|osx|win)\w*$", "", tool_version([str(b)] + cmd[1:]))
+    return out
+
+
 def tool_versions(ctx):
     f = ctx.p("infos", "versions_outils.tsv")
 
@@ -4694,7 +4791,7 @@ def tool_versions(ctx):
         "BLAST+": tool_version(["blastn", "-version"]),
         "DIAMOND": tool_version(["diamond", "version"]),
         "MUSCLE": re.sub(r"\.(linux|osx|win)\w*$", "", tool_version(["muscle", "-version"])),
-        "IQ-TREE": tool_version([which("iqtree2", "iqtree", "iqtree3") or "iqtree", "--version"]),
+        "IQ-TREE": tool_version([which("iqtree3", "iqtree", "iqtree2") or "iqtree", "--version"]),
         "RapidNJ": "2.3.2",
         "RAxML-NG": tool_version(["raxml-ng", "--version"]) if which("raxml-ng") else "?",
         "FastME": tool_version(["fastme", "--version"]) if which("fastme") else "?",
@@ -4705,6 +4802,9 @@ def tool_versions(ctx):
         "HMMER": tool_version(["hmmsearch", "-h"]),
         "trimAl": tool_version(["trimal", "--version"]),
         "FastTree": tool_version([which("FastTree", "fasttree") or "FastTree"]),
+        "PHYLIP": (lambda o: (re.search(r"version (3\.\d+)", o) or re.search(r"(3\.\d{2,3})", o) or [None, "3.697"])[1])(
+            subprocess.run(["bash", "-c", "echo Y | dnapars 2>&1 | head -5"], capture_output=True, text=True, timeout=20).stdout
+            if which("dnapars") else ""),
         "Biopython": pipv("biopython"),
         "SciPy": pipv("scipy"),
         "Matplotlib": pipv("matplotlib"),
@@ -4776,7 +4876,7 @@ def methods_references(ctx, v, methods=None):
                     f"model {M.get('model_used') or M['model']}; " + ({"ufboot": f"UFBoot2 {bs} + SH-aLRT {bs} replicates",
                                                                       "bootstrap": f"{bs} standard bootstrap replicates",
                                                                       "shlike": "SH-like local supports"}[M["support"]]),
-                    {"iqtree": "iqtree2", "raxml": "raxmlng", "fasttree": "fasttree2"}[M["app"]], "trees16s"))(tree16_saved(ctx)),
+                    {"iqtree": iq_key(v.get("IQ-TREE")), "raxml": raxml_keys(v.get("RAxML-NG"))[-1], "fasttree": "fasttree2"}[M["app"]], "trees16s"))(tree16_saved(ctx)),
         (lambda M: ("16S NJ tree", "FastME" if M.get("nj_app") == "fastme" else "RapidNJ",
                     v.get("FastME" if M.get("nj_app") == "fastme" else "RapidNJ", "?"),
                     f"{'BIONJ' if M.get('nj_method') == 'bionj' else 'NJ'}; {NJ_MODEL_TXT.get(M['nj'], NJ_MODEL_TXT['kimura'])[0]} distances; {bs} bootstrap replicates",
@@ -4792,7 +4892,8 @@ def methods_references(ctx, v, methods=None):
         ("Alignment trimming", "trimAl", v.get("trimAl", "?"), f"{core_saved(ctx)['trim']} mode", "trimal", "coretree"),
         ((lambda c: ("Core-genome ML tree", "FastTree", v.get("FastTree", "?"), "JTT+CAT; SH-like local supports", "fasttree2", "coretree")
           if c["tree_app"] == "fasttree" else
-          ("Core-genome ML tree", "IQ-TREE 2 (EasyCGTree)", "bundled", f"ModelFinder; UFBoot2 {bs}; SH-aLRT {bs}", "iqtree2", "coretree"))(core_saved(ctx))),
+          ("Core-genome ML tree", "IQ-TREE (called by EasyCGTree)", easycgtree_versions(ctx).get("IQ-TREE", "?"), f"ModelFinder; UFBoot2 {bs}; SH-aLRT {bs}",
+           iq_key(easycgtree_versions(ctx).get("IQ-TREE")), "coretree"))(core_saved(ctx))),
         *([("Core-genome species tree", "ASTRAL (weighted)", "bundled with EasyCGTree", "gene trees summarised; local posterior probabilities", "astral_w", "coretree")]
           if core_saved(ctx)["tree"] == "st" else
           [("Core-genome consensus tree", "Consense (PHYLIP)", "bundled with EasyCGTree", "majority-rule consensus of gene trees", "phylip", "coretree")]
@@ -4927,6 +5028,23 @@ def methods_not_included_sentence(ctx, G):
     miss = NI[NI["Assembly"] == "—"]
     man = NI[NI["Reason"].str.contains("manual inspection|authors", case=False)]
     bits = []
+    # génomes écartés après comparaison du 16S déposé (Sanger) de la souche type avec les copies du génome (D-85)
+    ex = excluded_load(ctx)
+    ex16 = ex[ex["reason"].astype(str).str.startswith("16S")] if len(ex) else ex
+    if len(ex16):
+        _, thr = exclude_16S_settings(ctx)
+        det = []
+        for _, r in ex16.iterrows():
+            m = re.search(r"best identity ([\d.]+)% between (\S+)", str(r.get("detail", "")))
+            det.append(f"{md_species(r['species'])} {strain_T(r.get('strain', ''))} ({r.get('assembly', '')}"
+                       + (f"; {m.group(1)}% identity with the deposited sequence {m.group(2)}" if m else "") + ")")
+        bits.append(f"the 16S rRNA gene sequences deposited for the type strains (obtained by Sanger sequencing) were compared with "
+                    f"the 16S rRNA gene copies extracted from the corresponding genome assemblies; the assembl{'ies' if len(ex16) > 1 else 'y'} of "
+                    + andjoin(det) + f", whose 16S rRNA gene copies shared less than {thr:g}% identity with the deposited sequence, "
+                    f"{'were' if len(ex16) > 1 else 'was'} considered not to correspond to the type strain and {'were' if len(ex16) > 1 else 'was'} "
+                    f"excluded from the genome-based analyses (Table ⟦ST:s16⟧)")
+        miss = miss[~miss["Species"].isin(set(ex16["species"]))]
+        man = man[~man["Species"].isin(set(ex16["species"]))]
     if len(miss):
         bits.append(f"no type-strain genome assembly was available for {andjoin([md_species(x) for x in miss['Species']])}")
     if len(man):
@@ -5570,14 +5688,16 @@ def core_methods_text(ctx, D, rb, v, fl, og_md):
     n = cs.get("n_genes") or "[n]"
     bs = int(ctx.cfg.get("bootstrap", 1000))
     aim = f"novelty of strain {fl}" if fl else "phylogenomic relationships"
+    ev = easycgtree_versions(ctx)   # versions réellement appelées par EasyCGTree
+    vv = lambda k: f" v{ev[k]}" if ev.get(k) and ev[k] != "?" else ""
     t = (f"To further confirm the {aim}, a core-genome phylogenomic tree was reconstructed with EasyCGTree "
          f"v{v.get('EasyCGTree', '?')} {rb.cite('easycgtree')} from {len(D['gt'])} genomes, including {og_md} as an outgroup. "
-         f"Open reading frames were predicted with Prodigal {rb.cite('prodigal')}, and {core_marker_txt(hmm, rb)} was identified "
-         f"with HMMER {rb.cite('hmmer')} (e-value 1e-10; genes present in ≥80% of the genomes and genomes containing ≥80% of "
-         f"the genes were retained). Each orthologous protein set was aligned with MUSCLE {rb.cite('muscle5')} and trimmed with "
-         f"trimAl {rb.cite('trimal')} (‘{trim}’ mode). ")
-    app_txt = (f"FastTree2 under the JTT (Jones–Taylor–Thornton) + CAT model {rb.cite('fasttree2')}" if app == "fasttree" else
-               f"IQ-TREE 2 {rb.cite('iqtree2')} with the best-fit model selected by ModelFinder {rb.cite('modelfinder')}, {bs} "
+         f"Open reading frames were predicted with Prodigal{vv('Prodigal')} {rb.cite('prodigal')}, and {core_marker_txt(hmm, rb)} was identified "
+         f"with HMMER{vv('HMMER')} {rb.cite('hmmer')} (e-value 1e-10; genes present in ≥80% of the genomes and genomes containing ≥80% of "
+         f"the genes were retained). Each orthologous protein set was aligned with MUSCLE{vv('MUSCLE')} {rb.cite('muscle5')} and trimmed with "
+         f"trimAl{vv('trimAl')} {rb.cite('trimal')} (‘{trim}’ mode). ")
+    app_txt = (f"FastTree{vv('FastTree')} under the JTT (Jones–Taylor–Thornton) + CAT model {rb.cite('fasttree2')}" if app == "fasttree" else
+               f"IQ-TREE{vv('IQ-TREE')} {rb.cite(iq_key(ev.get('IQ-TREE')))} with the best-fit model selected by ModelFinder {rb.cite('modelfinder')}, {bs} "
                f"ultrafast bootstrap {rb.cite('ufboot2')} and {bs} SH-aLRT replicates {rb.cite('shalrt')}")
     if approach == "sm":
         t += f"The concatenated alignment of {n} core genes (supermatrix) was used to construct a maximum-likelihood tree with {app_txt}."
@@ -5594,7 +5714,8 @@ def core_methods_text(ctx, D, rb, v, fl, og_md):
 def core_caption(ctx, D, rb, who, G, og_md):
     cs = core_saved(ctx)
     n = cs.get("n_genes") or "[n]"
-    app = f"FastTree2 (JTT+CAT) {rb.cite('fasttree2')}" if cs["tree_app"] == "fasttree" else f"IQ-TREE 2 {rb.cite('iqtree2')}"
+    app = (f"FastTree2 (JTT+CAT) {rb.cite('fasttree2')}" if cs["tree_app"] == "fasttree" else
+           f"IQ-TREE {rb.cite(iq_key(easycgtree_versions(ctx).get('IQ-TREE')))}")
     head = {"sm": f"Phylogenomic tree (maximum likelihood) of the concatenated alignment of {n} conserved core proteins",
             "st": f"Core-genes species tree (supertree) summarising {n} maximum-likelihood gene trees",
             "cs": f"Majority-rule consensus of {n} maximum-likelihood core-gene trees"}[cs["tree"]]
@@ -6501,11 +6622,31 @@ def step_article(ctx):
               f"{tbc('replace by the Sanger sequence if available')}. Pairwise 16S rRNA gene sequence similarities with the type "
               f"strains of the genus {G} were calculated from global pairwise alignments with Biopython "
               f"v{v.get('Biopython', '?')} {rb.cite('biopython')}.", style="Paragraph")
-    gen16 = [x for x, k in lab2src.items() if str(k).startswith("Extracted") and not (f0 is not None and x == g.loc[f0, "label"])]
+    nm16 = lambda x: md_species(' '.join(x.split()[:2])) + ' ' + ' '.join(x.split()[2:])
+    rows16 = src16.to_dict(orient="records") if len(src16) else []
+    focal_lab = g.loc[f0, "label"] if f0 is not None else None
+    gen16 = [r["Strain"] for r in rows16 if str(r["16S source used for trees"]).startswith("Extracted")
+             and r["Strain"] != focal_lab and r.get("Role") != "user"]
+    usr16 = [r["Strain"] for r in rows16 if str(r["16S source used for trees"]).startswith("Extracted")
+             and r["Strain"] != focal_lab and r.get("Role") == "user"]
+    part16 = [r for r in rows16 if r["16S source used for trees"] == "GenBank deposited sequence" and str(r.get("Note", "")).startswith("partial")]
+    nt16 = [r["Strain"] for r in rows16 if "not the type strain" in str(r.get("Note", ""))]
     if gen16:
-        P(f"For {andjoin([md_species(' '.join(x.split()[:2])) + ' ' + ' '.join(x.split()[2:]) for x in gen16])}, no suitable "
-          f"deposited 16S rRNA gene sequence was available, and the sequence extracted from the genome assembly was used "
+        P(f"For the type strain{'s' if len(gen16) > 1 else ''} of {andjoin([nm16(x) for x in gen16])}, no deposited 16S rRNA gene "
+          f"sequence longer than the genome copies was available, and the longest copy extracted from the genome assembly was used "
           f"(see 16S_sequence_sources).", style="Paragraph")
+    if part16:
+        P(f"The partial deposited 16S rRNA gene sequence{'s' if len(part16) > 1 else ''} of "
+          + andjoin([f"{nm16(r['Strain'])} ({r['Accession / origin']}, {r['Length (bp)']} bp)" for r in part16])
+          + f" {'were' if len(part16) > 1 else 'was'} used, as {'they were' if len(part16) > 1 else 'it was'} longer than the 16S rRNA gene "
+            f"copies recovered from the genome assembl{'ies' if len(part16) > 1 else 'y'}.", style="Paragraph")
+    if usr16:
+        P(f"For {andjoin([nm16(x) for x in usr16])}, no Sanger sequence was supplied and the 16S rRNA gene sequence was extracted "
+          f"from the genome assembly.", style="Paragraph")
+    if nt16:
+        P(f"Only type strains were included in the 16S rRNA gene trees; {andjoin([nm16(x) for x in nt16])}, which "
+          f"{'are not type strains' if len(nt16) > 1 else 'is not a type strain'}, {'were' if len(nt16) > 1 else 'was'} not included.",
+          style="Paragraph")
     P(f"The phylogenetic relationships {('of strain ' + fl + ' with') if mode == 'novel' else 'among'} the type strains of the "
       f"genus {G} were studied based on 16S rRNA gene sequences. Sequences were aligned with MUSCLE v{v.get('MUSCLE', '?')} "
       f"{rb.cite('muscle5')} (alignment provided as Dataset ⟦DS:aln16⟧). Phylogenetic analysis was performed using the maximum-likelihood {rb.cite('felsenstein1981')}, "
@@ -9726,6 +9867,11 @@ def extra_scope(ctx, kind="antismash"):
     gt = ctx.analysis_set()
     if gt.empty:
         return []
+    # par défaut : tous les génomes étudiés (souches types du genre + vos génomes), comme demandé (D-84) ;
+    # option <kind>_scope: closest pour revenir aux seules souches étudiées et à leurs plus proches voisines
+    if str(ctx.cfg.get(f"{kind}_scope", "all")).lower() != "closest":
+        ids = list(gt.loc[gt.role == "user", "id"]) + list(gt.loc[gt.role == "ingroup", "id"])
+        return ids[: int(ctx.cfg.get(f"{kind}_max", 80) or 80)]
     n_near = int(ctx.cfg.get(f"{kind}_n_closest", 3) or 0)
     nmax = int(ctx.cfg.get(f"{kind}_max", 10) or 10)
     ing = list(gt.loc[gt.role == "ingroup", "id"])
@@ -10691,7 +10837,7 @@ def check_tools():
     need = {"fastANI": "fastani", "muscle": "muscle", "barrnap": "barrnap", "rapidnj": "rapidnj",
             "perl": "perl", "git": "git"}
     miss = [k for k in need if not which(k)]
-    if not which("iqtree2", "iqtree", "iqtree3"):
+    if not which("iqtree3", "iqtree", "iqtree2"):
         miss.append("iqtree")
     if not which("mpboot", "mpboot-avx"):
         miss.append("mpboot")

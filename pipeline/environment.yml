@@ -7,21 +7,21 @@ dependencies:
   - perl
   - git
   - barrnap
-  - muscle=5
-  - iqtree>=2.2
-  - raxml-ng
+  - muscle>=5.3
+  - iqtree>=3.1
+  - raxml-ng>=2.0
   - rapidnj
   - mpboot
   - fastani=1.34
   - skani
   - prodigal
-  - hmmer
+  - hmmer>=3.4
   - diamond
   - blast
   - fastme
   - phylip
-  - trimal
-  - fasttree
+  - trimal>=1.5
+  - fasttree>=2.2
   - biopython
   - pandas
   - numpy
