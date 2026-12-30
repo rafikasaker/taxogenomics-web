@@ -3775,7 +3775,7 @@ METHOD_REFS = {
     "iqtree2": ("Minh BQ, Schmidt HA, Chernomor O, Schrempf D, Woodhams MD, et al. IQ-TREE 2: new models and efficient methods for phylogenetic inference in the genomic era. Mol Biol Evol 2020;37:1530–1534.", "10.1093/molbev/msaa015"),
     "modelfinder": ("Kalyaanamoorthy S, Minh BQ, Wong TKF, von Haeseler A, Jermiin LS. ModelFinder: fast model selection for accurate phylogenetic estimates. Nat Methods 2017;14:587–589.", "10.1038/nmeth.4285"),
     "ufboot2": ("Hoang DT, Chernomor O, von Haeseler A, Minh BQ, Vinh LS. UFBoot2: improving the ultrafast bootstrap approximation. Mol Biol Evol 2018;35:518–522.", "10.1093/molbev/msx281"),
-    "shalrt": ("Guindon S, Dufayard J-F, Lefort V, Anisimova M, Hordijk W, et al. New algorithms and methods to estimate maximum-likelihood phylogenies: assessing the performance of PhyML 3.0. Syst Biol 2010;59:307–321.", "10.1093/sysbio/syq010"),
+    "shalrt": ("Anisimova M, Gil M, Dufayard J-F, Dessimoz C, Gascuel O. Survey of branch support methods demonstrates accuracy, power, and robustness of fast likelihood-based approximation schemes. Syst Biol 2011;60:685–699.", "10.1093/sysbio/syr041"),
     "felsenstein1981": ("Felsenstein J. Evolutionary trees from DNA sequences: a maximum likelihood approach. J Mol Evol 1981;17:368–376.", "10.1007/BF01734359"),
     "saitou1987": ("Saitou N, Nei M. The neighbor-joining method: a new method for reconstructing phylogenetic trees. Mol Biol Evol 1987;4:406–425.", "10.1093/oxfordjournals.molbev.a040454"),
     "rapidnj": ("Simonsen M, Mailund T, Pedersen CNS. Rapid neighbour-joining. In: Crandall KA, Lagergren J (editors). Algorithms in Bioinformatics. Berlin, Heidelberg: Springer; 2008. pp. 113–122.", "10.1007/978-3-540-87361-7_10"),
