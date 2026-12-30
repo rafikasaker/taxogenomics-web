@@ -394,11 +394,18 @@ def run_job(job):
         try:
             state = storage_download(f"results/{aid}/state.zip")
         except requests.HTTPError:
-            update(aid, status="error", finished_at=now(),
-                   error="L'état de cette analyse n'a pas été enregistré (archive trop lourde avant la v1.18.1) : la relance "
-                         "partielle et l'import TYGS sont impossibles pour elle. Cliquez sur « ↻ Relancer » pour refaire "
-                         "toute l'analyse ; les suivantes n'auront plus ce problème.")
-            return
+            state = None
+    if mode == "tygs" and state is None:
+        # état non enregistré (analyses d'avant la v1.18.1) : on refait toute l'analyse au lieu d'échouer (D-88)
+        print("  état de l'analyse absent : analyse complète (avec l'import TYGS si fourni)", flush=True)
+        mode, rerun = "full", []
+        if base is not None:
+            base.mkdir(parents=True, exist_ok=True)
+            try:
+                fetch_tygs(job, base)
+            except Exception as e:
+                print(f"  TYGS non importé : {e}", flush=True)
+    if mode == "tygs":
         base.mkdir(parents=True, exist_ok=True)
         zipfile.ZipFile(io.BytesIO(state)).extractall(base)
         fetch_tygs(job, base)
@@ -473,7 +480,7 @@ def run_job(job):
     tygs_pending = not summary.get("tygs_ok")
     status = "error" if rc != 0 else ("waiting_tygs" if tygs_pending else "done")
     extra = {}
-    if rerun:  # la relance partielle est faite : l'import TYGS suivant redeviendra normal
+    if rerun or (job.get("options") or {}).get("rerun_steps"):  # relance partielle faite (ou remplacée par une analyse complète)
         opts = {k: v for k, v in (job.get("options") or {}).items() if k not in ("rerun_steps", "mode") and not k.startswith("_")}
         extra["options"] = opts
     update(aid, status=status, results=summary, finished_at=now(), step=None,
