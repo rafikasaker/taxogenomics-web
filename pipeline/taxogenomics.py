@@ -5865,6 +5865,16 @@ def dataset_s1_genomes(ctx, D, out):
                      "Completeness (%)": q.get("completeness", r.get("checkm_completeness", "")),
                      "Contamination (%)": q.get("contamination", r.get("checkm_contamination", "")),
                      "Quality method": q.get("qc_method", ""), "QC status": q.get("status", "")})
+    # souches types sans génome (16S seul) : code de la souche type + accession 16S entre parenthèses (D-88)
+    src = ctx.p("rrna", "16S_sequence_sources.tsv")
+    if src.exists():
+        S = pd.read_csv(src, sep="\t", dtype=str).fillna("")
+        for _, r in S[S["Role"].str.contains("no genome", na=False)].iterrows():
+            acc = r.get("Accession / origin", "")
+            n_og = sum(1 for x in rows if x.get("Role") == "outgroup")
+            rows.insert(len(rows) - n_og, {"Taxon": f"{r['Strain']} ({acc})" if acc else r["Strain"],
+                         "Role": "type strain (no genome available; 16S rRNA gene sequence only)",
+                         "Assembly accession": "not available"})
     pd.DataFrame(rows).to_excel(out, index=False)
     return out
 
@@ -6647,9 +6657,11 @@ def step_article(ctx):
         P(f"Only type strains were included in the 16S rRNA gene trees; {andjoin([nm16(x) for x in nt16])}, which "
           f"{'are not type strains' if len(nt16) > 1 else 'is not a type strain'}, {'were' if len(nt16) > 1 else 'was'} not included.",
           style="Paragraph")
+    L16, C16 = aln16_stats(ctx)
     P(f"The phylogenetic relationships {('of strain ' + fl + ' with') if mode == 'novel' else 'among'} the type strains of the "
       f"genus {G} were studied based on 16S rRNA gene sequences. Sequences were aligned with MUSCLE v{v.get('MUSCLE', '?')} "
-      f"{rb.cite('muscle5')} (alignment provided as Dataset ⟦DS:aln16⟧). Phylogenetic analysis was performed using the maximum-likelihood {rb.cite('felsenstein1981')}, "
+      f"{rb.cite('muscle5')}" + (f", yielding a final alignment of {L16:,} nucleotide positions, of which {C16:.1f} % were constant "
+      f"sites (Dataset ⟦DS:aln16⟧)" if L16 else " (alignment provided as Dataset ⟦DS:aln16⟧)") + f". Phylogenetic analysis was performed using the maximum-likelihood {rb.cite('felsenstein1981')}, "
       f"neighbour-joining {rb.cite('saitou1987')} and maximum-parsimony {rb.cite('fitch1971')} algorithms. The maximum-likelihood "
       f"tree was inferred with {ml16_texts(M16, rb, v)[0]}. The neighbour-joining "
       f"tree was built with {nj16_program_text(M16, rb, v)} using {nj16_text(M16, rb)}, and the "
@@ -6686,12 +6698,13 @@ def step_article(ctx):
       + (f"Core-proteome AAI (cAAI) {rb.cite('kuzmanovic2022')} was calculated as the proportion of identical residues over "
          f"the gap-free positions shared by each pair of sequences in the concatenated alignment of the single-copy core "
          f"proteins used for the core-genome phylogeny. " if D.get("caai") is not None else "")
-      + V("heat", f"{HP[0]} and {HP[1]} values were plotted as a heatmap whose rows follow an average-linkage clustering of the "
-                  f"{HP[0]} values (SciPy v{v.get('SciPy', '?')} {rb.cite('scipy')}; Matplotlib v{v.get('Matplotlib', '?')} "
-                  f"{rb.cite('matplotlib')}).",
-          f"A heatmap of {HP[0]} and {HP[1]} values, ordered by hierarchical clustering (average linkage) of the {HP[0]} matrix, "
-          f"was drawn with SciPy v{v.get('SciPy', '?')} {rb.cite('scipy')} and Matplotlib v{v.get('Matplotlib', '?')} "
-          f"{rb.cite('matplotlib')}.")
+      + V("heat", f"{HP[0]} (upper triangle) and {HP[1]} (lower triangle) values were plotted as a heatmap. Genomes were ordered "
+                  f"according to the UPGMA dendrogram shown beside the heatmap, computed from the Euclidean distances between their "
+                  f"{HP[0]} profiles (the vector of {HP[0]} values of each genome against all genomes) (SciPy v{v.get('SciPy', '?')} "
+                  f"{rb.cite('scipy')}; Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}).",
+          f"A heatmap of {HP[0]} (upper triangle) and {HP[1]} (lower triangle) values was drawn with SciPy v{v.get('SciPy', '?')} "
+          f"{rb.cite('scipy')} and Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}; genomes were ordered by a UPGMA "
+          f"dendrogram of the Euclidean distances between their {HP[0]} profiles, shown beside the heatmap.")
       + (f" To look for natural discontinuities that could mark the genus boundary, the frequency distribution of the pairwise "
          f"{andjoin(DISTN)} values among the type strains was plotted as a histogram with 1% bins, following Du et al. "
          f"{rb.cite('du2022')} (Fig. ⟦SF:dist⟧)." if DISTN else ""),
@@ -7434,7 +7447,9 @@ def step_article(ctx):
                       "Osmoadaptation_genes.xlsx."))
     dcaps = [("Dataset ⟦DS:genomes⟧", "Genome assemblies used in this study: NCBI accession, strain, assembly level, number of "
                                       "contigs, N50, genome size, G+C content, and completeness and contamination estimated with "
-                                      "CheckM (lineage-specific marker genes); type strains are marked with a superscript T."),
+                                      "CheckM (lineage-specific marker genes); type strains are marked with a superscript T. Type strains without an "
+                                      "available genome are listed by their strain designation followed by the accession number "
+                                      "of their 16S rRNA gene sequence in parentheses."),
              ("Dataset ⟦DS:aln16⟧", "Multiple sequence alignment (MUSCLE v5) of the 16S rRNA gene sequences used to infer the "
                                     "maximum-likelihood (Fig. ⟦F:ml16⟧), neighbour-joining (Fig. ⟦SF:nj16⟧) and maximum-parsimony "
                                     "(Fig. ⟦SF:mp16⟧) trees, in FASTA format.")]
@@ -7695,8 +7710,11 @@ def alignment_pdf(aln_fasta, names, out_pdf, title, subtitle, block=213, name_w=
         fig, y = new_page()
         fig.text(x0, y, title, fontdict={"family": "monospace", "size": 7.5}, va="top")
         y -= 11 / 72 / H
-        fig.text(x0, y, subtitle, fontdict={"family": "monospace", "size": 5}, va="top")
-        y -= 16 / 72 / H
+        if subtitle:
+            fig.text(x0, y, subtitle, fontdict={"family": "monospace", "size": 5}, va="top")
+            y -= 16 / 72 / H
+        else:
+            y -= 6 / 72 / H
         for c0, c1 in blocks:
             need = (len(rows) + 2) * lh
             if y - need < bottom:
@@ -7728,6 +7746,28 @@ def alignment_ids(ctx, gt):
     return out
 
 
+def aln16_stats(ctx):
+    """(positions alignées, % de sites constants) de l'alignement 16S utilisé pour les arbres (Dataset S2).
+    Site constant : colonne où toutes les séquences portent la même base (gaps et bases ambiguës ignorés), comme IQ-TREE/MEGA."""
+    aln = ctx.p("rrna", "Dataset_S2_alignement_16S.fasta")
+    if not aln.exists():
+        return None, None
+    rep = ctx.p("rrna", "phylogenie_16S") / "ML_iqtree.iqtree"   # chiffre rapporté par IQ-TREE pour l'arbre ML
+    if rep.exists():
+        t = rep.read_text(errors="ignore")
+        mL = re.search(r"with (\d+) columns", t)
+        mC = re.search(r"Number of constant sites:\s*\d+\s*\(=\s*([\d.]+)% of all sites\)", t)
+        if mL and mC:
+            return int(mL.group(1)), float(mC.group(1))
+    seqs = [str(r.seq).upper() for r in SeqIO.parse(aln, "fasta")]
+    if not seqs:
+        return None, None
+    L = max(len(x) for x in seqs)
+    seqs = [x.ljust(L, "-") for x in seqs]
+    const = sum(1 for c in range(L) if len({x[c] for x in seqs} & set("ACGTU")) <= 1)
+    return L, 100.0 * const / L
+
+
 def alignment_pdf_for(ctx, label="Dataset S2", figs="Fig. 3, Fig. S1 and Fig. S2"):
     aln = ctx.p("rrna", "Dataset_S2_alignement_16S.fasta")
     if not aln.exists():
@@ -7744,8 +7784,7 @@ def alignment_pdf_for(ctx, label="Dataset S2", figs="Fig. 3, Fig. S1 and Fig. S2
     alignment_pdf(aln, ids, out,
                   title=f"{label}. Multiple sequence alignment of the 16S rRNA gene sequences used to build {figs} "
                         f"({len(recs)} taxa).",
-                  subtitle=f'{len(recs)} sequences, {L} aligned positions. "-" = gap. Sequence identifiers as deposited '
-                           f'(accession in the header; "Sanger" = sequence of this study; "genome" = extracted from the genome assembly).')
+                  subtitle="")
     ctx.p("rrna", "Alignment_16S.pdf").unlink(missing_ok=True)
     log.info(f"[16S] Alignement lisible -> 02_Sequences_16S_rRNA/{out.name}")
 
