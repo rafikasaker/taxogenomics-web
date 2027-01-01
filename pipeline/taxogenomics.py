@@ -4044,6 +4044,9 @@ METHOD_REFS = {
     "gtdbtk2": ("Chaumeil PA, Mussig AJ, Hugenholtz P, Parks DH. GTDB-Tk v2: memory friendly classification with the genome taxonomy database. Bioinformatics 2022;38:5315–5316.", "10.1093/bioinformatics/btac672"),
     "gtdb2022": ("Parks DH, Chuvochina M, Rinke C, Mussig AJ, Chaumeil PA, et al. GTDB: an ongoing census of bacterial and archaeal diversity through a phylogenetically consistent, rank normalized and complete genome-based taxonomy. Nucleic Acids Res 2022;50:D785–D794.", "10.1093/nar/gkab776"),
     "dbcan3": ("Zheng J, Ge Q, Yan Y, Zhang X, Huang L, Yin Y. dbCAN3: automated carbohydrate-active enzyme and substrate annotation. Nucleic Acids Res 2023;51:W115–W121.", "10.1093/nar/gkad328"),
+    "dbcan2": ("Zhang H, Yohe T, Huang L, Entwistle S, Wu P, Yang Z, Busk PK, Xu Y, Yin Y. dbCAN2: a meta server for automated carbohydrate-active enzyme annotation. Nucleic Acids Res 2018;46:W95–W101.", "10.1093/nar/gky418"),
+    "pyrodigal": ("Larralde M. Pyrodigal: Python bindings and interface to Prodigal, an efficient method for gene prediction in prokaryotes. J Open Source Softw 2022;7:4296.", "10.21105/joss.04296"),
+    "pyhmmer": ("Larralde M, Zeller G. PyHMMER: a Python library binding to HMMER for efficient sequence analysis. Bioinformatics 2023;39:btad214.", "10.1093/bioinformatics/btad214"),
     "cazy2022": ("Drula E, Garron ML, Dogan S, Lombard V, Henrissat B, Terrapon N. The carbohydrate-active enzyme database: functions and literature. Nucleic Acids Res 2022;50:D571–D577.", "10.1093/nar/gkab1045"),
     "fastme": ("Lefort V, Desper R, Gascuel O. FastME 2.0: a comprehensive, accurate, and fast distance-based phylogeny inference program. Mol Biol Evol 2015;32:2798–2800.", "10.1093/molbev/msv150"),
     "farris1972": ("Farris JS. Estimating phylogenetic trees from distance matrices. Am Nat 1972;106:645–668.", "10.1086/282802"),
@@ -7065,13 +7068,37 @@ def step_article(ctx):
         mm = CZM.get("methods", ["diamond", "hmm"])
         mtxt = andjoin([{"diamond": "DIAMOND searches against the CAZy database", "hmm": "HMMER searches against the dbCAN HMM profiles",
                          "dbCANsub": "dbCAN-sub profiles"}[x] for x in mm])
-        P(f"Carbohydrate-active enzymes (CAZymes) {rb.cite('cazy2022')} were annotated in the proteins of "
-          f"{andjoin([md_species(' '.join(c.split()[:2])) + (' ' + ' '.join(c.split()[2:]) if len(c.split()) > 2 else '') for c in CZC.columns])} "
-          f"with run_dbcan (dbCAN3) {rb.cite('dbcan3')}, combining {mtxt}; a gene was counted as a CAZyme when "
-          f"{'both methods' if CZM.get('min_tools', 2) >= 2 and len(mm) == 2 else 'at least two methods' if CZM.get('min_tools', 2) >= 2 else 'the method'} "
-          f"agreed. Glycoside hydrolases (GH), glycosyltransferases (GT), polysaccharide lyases (PL), carbohydrate esterases "
-          f"(CE), auxiliary activities (AA) and carbohydrate-binding modules (CBM) were compared between strains "
-          f"(Tables ⟦ST:cazy⟧ and ⟦ST:cazypa⟧; Fig. ⟦SF:cazy⟧).", style="Paragraph")
+        cv = CZM.get("versions", {}) or {}
+        dbl = str(cv.get("database", ""))
+        mdb = re.match(r"db_v(\d+)-(\d+)-(\d+)_(\d+)-(\d+)-(\d+)", dbl)
+        dbtxt = (f"dbCAN database v{mdb.group(1)}.{mdb.group(2)}.{mdb.group(3)}, released "
+                 f"{dt.date(int(mdb.group(6)), int(mdb.group(5)), int(mdb.group(4))).strftime('%-d %B %Y')}") if mdb else "dbCAN database"
+        mtxt2 = andjoin([{"diamond": f"the CAZy database with DIAMOND v{v.get('DIAMOND', '?')} {rb.cite('diamond')}",
+                          "hmm": f"the dbCAN HMM profiles with pyHMMER v{cv.get('pyhmmer') or '?'} {rb.cite('pyhmmer')}",
+                          "dbCANsub": "the dbCAN-sub HMM profiles"}[x] for x in mm])
+        gl = andjoin([md_species(' '.join(c.split()[:2])) + (' ' + ' '.join(c.split()[2:]) if len(c.split()) > 2 else '') for c in CZC.columns])
+        two = len(CZC.columns) == 2
+        if CZM.get("mode") == "prok":
+            P(f"{'Both' if two else 'The'} genomes of {gl} were screened for carbohydrate-active enzymes (CAZymes) {rb.cite('cazy2022')} "
+              f"with the standalone run_dbcan tool (v{cv.get('run_dbcan') or '?'}) {rb.cite('dbcan3')}, which calls open reading frames "
+              f"with Pyrodigal v{cv.get('pyrodigal') or '?'} {rb.cite('pyrodigal')} before searching the predicted proteins against "
+              f"{mtxt2} ({dbtxt}) {rb.cite('dbcan2')}; a gene was counted as a CAZyme when "
+              f"{'both methods' if CZM.get('min_tools', 2) >= 2 and len(mm) == 2 else 'at least two methods' if CZM.get('min_tools', 2) >= 2 else 'the method'} "
+              f"agreed. Resulting hits were binned into the standard CAZy classes (glycoside hydrolases, GH; glycosyltransferases, GT; "
+              f"polysaccharide lyases, PL; carbohydrate esterases, CE; auxiliary activities, AA; carbohydrate-binding modules, CBM); "
+              f"comparing the family complements of the {'two genomes' if two else 'genomes'} then identified which families are shared "
+              f"and which are genome-specific (Tables ⟦ST:cazy⟧ and ⟦ST:cazypa⟧; Fig. ⟦SF:cazy⟧). "
+              + ("This analysis was interpreted as supplementary evidence of genomic and functional coherence between the strains."
+                 if CZM.get("scope") == "reclass" else
+                 "This analysis was used to compare the carbohydrate-active enzyme repertoire of the strain(s) studied with those of the "
+                 "other genomes of the dataset."), style="Paragraph")
+        else:   # résultats d'une version antérieure (protéines Prodigal)
+            P(f"Carbohydrate-active enzymes (CAZymes) {rb.cite('cazy2022')} were annotated in the proteins of {gl} "
+              f"with run_dbcan (dbCAN3) {rb.cite('dbcan3')}, combining {mtxt}; a gene was counted as a CAZyme when "
+              f"{'both methods' if CZM.get('min_tools', 2) >= 2 and len(mm) == 2 else 'at least two methods' if CZM.get('min_tools', 2) >= 2 else 'the method'} "
+              f"agreed. Glycoside hydrolases (GH), glycosyltransferases (GT), polysaccharide lyases (PL), carbohydrate esterases "
+              f"(CE), auxiliary activities (AA) and carbohydrate-binding modules (CBM) were compared between strains "
+              f"(Tables ⟦ST:cazy⟧ and ⟦ST:cazypa⟧; Fig. ⟦SF:cazy⟧).", style="Paragraph")
     if SMASH:
         vers = sorted({r.get("version", "") for r in SMASH.values() if r.get("version")})
         P(f"Biosynthetic gene clusters (BGCs) of secondary metabolites were predicted in the genomes of "
@@ -7724,7 +7751,9 @@ def step_article(ctx):
                       "genomes compared (relaxed detection strictness). Hybrid regions are counted under each of their types."))
     if len(CZC):
         stabs.append(("Table ⟦ST:cazy⟧",
-                      "Carbohydrate-active enzyme (CAZyme) content of the genomes compared, annotated with run_dbcan (dbCAN3; "
+                      "Carbohydrate-active enzyme (CAZyme) content of the genomes compared, annotated with run_dbcan "
+                      + (f"v{(CZM.get('versions') or {}).get('run_dbcan')} " if (CZM.get('versions') or {}).get('run_dbcan') else "")
+                      + ("(Pyrodigal gene calls; " if CZM.get("mode") == "prok" else "(dbCAN3; ")
                       + andjoin({"diamond": "DIAMOND against CAZy", "hmm": "dbCAN HMMs", "dbCANsub": "dbCAN-sub"}[x] for x in CZM.get("methods", ["diamond", "hmm"]))
                       + "): number of domains of each class and total number of CAZyme genes.",
                       ["Class"] + [md_species(" ".join(c.split()[:2])) + (" " + Tm(" ".join(c.split()[2:])) if len(c.split()) > 2 else "") for c in CZC.columns],
@@ -7891,6 +7920,7 @@ def step_article(ctx):
                     shutil.copy(src, sub_dir / f"Fig_{NUMS[c_ + ':' + k_]}{ext}")
         for src, key in ((ctx.p("rrna", "Dataset_S2_16S_alignment.pdf"), "DS:aln16"),
                          (ctx.p("rrna", "Dataset_S2_16S_alignment.fasta"), "DS:aln16"),
+                         (ctx.p("rrna", "Dataset_S2_16S_alignment.docx"), "DS:aln16"),
                          (ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", "DS:chemmat"),
                          (ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx", "ST:chemmark"),
                          (ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", "ST:chemdisc"),
@@ -8100,8 +8130,53 @@ def alignment_pdf_for(ctx, label="Dataset S2", figs="Fig. 3, Fig. S1 and Fig. S2
                   title=f"{label}. Multiple sequence alignment of the 16S rRNA gene sequences used to build {figs} "
                         f"({len(recs)} taxa).",
                   subtitle="")
+    try:   # même jeu de données en Word (D-91)
+        alignment_docx(recs, ids, ctx.p("rrna", "Dataset_S2_16S_alignment.docx"),
+                       title=f"{label}. Multiple sequence alignment of the 16S rRNA gene sequences used to build {figs} "
+                             f"({len(recs)} taxa).")
+    except Exception as e:
+        log.warning(f"[16S] Dataset S2 en Word non produit : {e}")
     ctx.p("rrna", "Alignment_16S.pdf").unlink(missing_ok=True)
-    log.info(f"[16S] Alignement lisible -> 02_Sequences_16S_rRNA/{out.name}")
+    log.info(f"[16S] Alignement lisible -> 02_Sequences_16S_rRNA/{out.name} (+ .docx)")
+
+
+def alignment_docx(recs, names, out, title, block=150, name_w=52, fs=5.5):
+    """Dataset S2 en Word : page US Letter paysage, police à chasse fixe (Courier New), blocs « position a-b »,
+    mêmes identifiants que le PDF."""
+    from docx import Document
+    from docx.shared import Pt, Inches
+    from docx.enum.section import WD_ORIENT
+    from docx.oxml.ns import qn
+    doc = Document()
+    sec = doc.sections[0]
+    sec.orientation = WD_ORIENT.LANDSCAPE
+    sec.page_width, sec.page_height = Inches(11), Inches(8.5)
+    for m in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+        setattr(sec, m, Inches(0.5))
+    st = doc.styles["Normal"]
+    st.font.name = "Courier New"
+    st.element.rPr.rFonts.set(qn("w:eastAsia"), "Courier New")
+    st.font.size = Pt(fs)
+    st.paragraph_format.space_after = Pt(0)
+    st.paragraph_format.space_before = Pt(0)
+    st.paragraph_format.line_spacing = 1.0
+    h = doc.add_paragraph()
+    r = h.add_run(title)
+    r.bold, r.font.size, r.font.name = True, Pt(9), "Times New Roman"
+    L = max(len(x.seq) for x in recs)
+    rows = [(names.get(x.id, x.id)[:name_w].ljust(name_w + 1), str(x.seq).upper().ljust(L, "-")) for x in recs]
+    for c0 in range(0, L, block):
+        c1 = min(c0 + block, L)
+        p = doc.add_paragraph()
+        p.paragraph_format.keep_with_next = True
+        p.paragraph_format.space_before = Pt(fs)
+        p.add_run(" " * (name_w + 1) + f"position {c0 + 1}-{c1}")
+        for k, (nm, sq) in enumerate(rows):
+            p = doc.add_paragraph()
+            if k < len(rows) - 1:
+                p.paragraph_format.keep_with_next = True   # un bloc ne se coupe pas d'une page à l'autre
+            p.add_run(nm + sq[c0:c1])
+    doc.save(out)
 
 
 # =====================================================================
@@ -10646,17 +10721,32 @@ def tool_cache_dir(ctx):
     return d
 
 
-def venv_tool(ctx, pkg, exe):
-    """Outil Python installé dans son propre environnement (ses dépendances entrent en conflit avec le pipeline)."""
-    if which(exe) and pkg != "gtdbtk":
+def venv_tool(ctx, pkg, exe, version=None):
+    """Outil Python installé dans son propre environnement (ses dépendances entrent en conflit avec le pipeline).
+    version : version épinglée (réinstallée si une autre est présente)."""
+    if which(exe) and pkg != "gtdbtk" and (not version or pkg_version_of(which(exe), pkg) == version):
         return which(exe)
     vd = tool_cache_dir(ctx) / f"{pkg}_venv"
     b = vd / "bin" / exe
-    if not b.exists():
-        log.info(f"[{pkg}] installation dans {vd} (une seule fois)")
-        subprocess.run([sys.executable, "-m", "venv", str(vd)], check=True)
-        subprocess.run([str(vd / "bin" / "pip"), "install", "-q", pkg], check=True)
+    if not b.exists() or (version and pkg_version_of(str(b), pkg) != version):
+        log.info(f"[{pkg}] installation{' de la v' + version if version else ''} dans {vd} (une seule fois)")
+        if not (vd / "bin" / "pip").exists():
+            subprocess.run([sys.executable, "-m", "venv", str(vd)], check=True)
+        subprocess.run([str(vd / "bin" / "pip"), "install", "-q", f"{pkg}=={version}" if version else pkg], check=True)
     return str(b) if b.exists() else None
+
+
+def pkg_version_of(exe, pkg):
+    """Version d'un paquet Python installé à côté d'un exécutable (même environnement)."""
+    py = Path(exe).parent / "python"
+    if not py.exists():
+        py = Path(exe).parent / "python3"
+    try:
+        r = subprocess.run([str(py), "-c", f"import importlib.metadata as m; print(m.version('{pkg}'))"],
+                           capture_output=True, text=True, timeout=60)
+        return r.stdout.strip()
+    except Exception:
+        return ""
 
 
 def gtdbtk_data(ctx):
@@ -10780,6 +10870,28 @@ def gtdbtk_info(ctx):
 DBCAN_S3 = "https://dbcan.s3.us-west-2.amazonaws.com/db_v5-2-9_5-5-2026"
 
 
+DBCAN_VERSION = "5.2.9"   # run_dbcan (PyPI « dbcan ») ; même version que la base dbCAN ci-dessus
+CAZY_SCOPE_NOTE = {}
+
+
+def cazy_scope(ctx):
+    """Génomes comparés pour les CAZymes (D-91) : en reclassification, seulement les souches des espèces à reclasser
+    (et vos souches de la même grappe) ; pour une nouvelle espèce ou une étude comparative, tout le jeu de données."""
+    want = str(ctx.cfg.get("study_type", "auto") or "auto").strip().lower()
+    want = {"reclassification": "reclass", "reclass": "reclass"}.get(want, want)
+    gt = ctx.analysis_set()
+    has_user = bool(len(gt[gt.role == "user"])) if len(gt) else False
+    if want == "reclass" or (want in ("", "auto") and not has_user):
+        groups = reclass_groups(ctx)
+        ids = list(dict.fromkeys(x for g_ in groups for x in g_ if x in set(gt["id"])))
+        if len(ids) >= 2:
+            CAZY_SCOPE_NOTE["v"] = "reclass"
+            log.info(f"[CAZymes] reclassification : comparaison limitée aux {len(ids)} souches à reclasser")
+            return ids
+    CAZY_SCOPE_NOTE["v"] = "all"
+    return extra_scope(ctx, "cazy")
+
+
 def cazy_enabled(ctx):
     return str(ctx.cfg.get("cazymes", False)).strip().lower() in ("true", "1", "yes", "oui")
 
@@ -10818,10 +10930,10 @@ def step_cazy(ctx):
     if not cazy_enabled(ctx):
         log.info("[CAZymes] option désactivée")
         return
-    ids = extra_scope(ctx, "cazy")
+    ids = cazy_scope(ctx)
     if not ids:
         return
-    exe = venv_tool(ctx, "dbcan", "run_dbcan")
+    exe = venv_tool(ctx, "dbcan", "run_dbcan", version=str(ctx.cfg.get("dbcan_version", DBCAN_VERSION)))
     if not exe:
         log.warning("[CAZymes] run_dbcan non installable : étape ignorée")
         return
@@ -10832,15 +10944,23 @@ def step_cazy(ctx):
     lab = dict(zip(gt["id"], gt["label"]))
     env = {**os.environ, "PATH": os.pathsep.join([str(Path(exe).parent), os.environ.get("PATH", "")])}
     fam_counts, rows = {}, []
+    vers = {"run_dbcan": pkg_version_of(exe, "dbcan"), "pyrodigal": pkg_version_of(exe, "pyrodigal"),
+            "pyhmmer": pkg_version_of(exe, "pyhmmer"), "database": DBCAN_S3.rsplit("/", 1)[-1]}
+    sig = json.dumps({"v": vers["run_dbcan"], "mode": "prok", "methods": meth})
     for gid in ids:
-        faa = proteins_of(ctx, gid)
         od = ctx.d["cazy"] / gid
         ov = od / "overview.tsv"
+        pf = od / "params.json"
+        if ov.exists() and (not pf.exists() or pf.read_text() != sig):   # autre version ou autre protocole : refait
+            shutil.rmtree(od, ignore_errors=True)
         if not ov.exists():
-            log.info(f"[CAZymes] {lab.get(gid, gid)} : run_dbcan ({', '.join(meth)})")
-            r = subprocess.run([exe, "CAZyme_annotation", "--mode", "protein", "--input_raw_data", str(faa), "--output_dir", str(od),
-                                "--db_dir", str(db), "--methods", ",".join(meth), "--threads", str(ctx.threads)],
+            log.info(f"[CAZymes] {lab.get(gid, gid)} : run_dbcan v{vers['run_dbcan']} (génome, Pyrodigal ; {', '.join(meth)})")
+            r = subprocess.run([exe, "CAZyme_annotation", "--mode", "prok", "--input_raw_data", str(genome_file(ctx, gid)),
+                                "--output_dir", str(od), "--db_dir", str(db), "--methods", ",".join(meth),
+                                "--threads", str(ctx.threads)],
                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if ov.exists():
+                pf.write_text(sig)
             (ctx.d["cazy"] / f"{gid}.log").write_text(r.stdout[-5000:] + r.stderr[-5000:])
             if not ov.exists():
                 log.warning(f"[CAZymes] {gid} : pas de résultat (voir {gid}.log)")
@@ -10878,7 +10998,8 @@ def step_cazy(ctx):
     PA.to_excel(ctx.p("cazy", "CAZymes_presence_absence.xlsx"))
     C.to_csv(ctx.p("cazy", "CAZymes_classes.tsv"), sep="\t")
     F.to_csv(ctx.p("cazy", "CAZymes_families.tsv"), sep="\t")
-    json.dump({"methods": meth, "min_tools": need, "ids": list(fam_counts)}, open(ctx.p("cazy", "cazy.json"), "w"), indent=1)
+    json.dump({"methods": meth, "min_tools": need, "ids": list(fam_counts), "versions": vers, "mode": "prok",
+               "scope": CAZY_SCOPE_NOTE.get("v", "all")}, open(ctx.p("cazy", "cazy.json"), "w"), indent=1)
     try:
         cols = list(C.columns)
         fig, ax = plt.subplots(figsize=(max(5.5, 0.9 * len(cols) + 3), 4.2))
