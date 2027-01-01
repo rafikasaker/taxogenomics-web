@@ -1159,6 +1159,7 @@ def step_genomes(ctx):
     allrep = pd.DataFrame(reports)
     allrep.to_csv(ctx.p("infos", "NCBI_tous_assemblages_type.tsv"), sep="\t", index=False)
     rows, missing, miss_why = [], [], []
+    alts_ = {}
     for _, s in sp.iterrows():
         allc = [r for r in reports if r["species_ncbi"] == s["species"]]
         cands = [r for r in allc if type_strain_ok(r, s.get("type_strains", ""))]
@@ -1183,6 +1184,7 @@ def step_genomes(ctx):
                             f"({s.get('type_strains', '')}) : espèce sans génome de souche type")
             continue
         b = prefer_source(ctx, pick_best(cands))
+        alts_[safe_id(s["species"])] = ranked_alternatives(ctx, cands, b)
         if type_strain_ok(b, s.get("type_strains", "")) == "lpsn":
             b["selection"] = str(b.get("selection", "")) + "; type strain identified by its culture-collection number (LPSN), not flagged by NCBI"
         if len(cands) > 1:
@@ -1205,6 +1207,12 @@ def step_genomes(ctx):
         log.warning(f"[Outgroup] {og['name']} fait aussi partie du groupe étudié : retiré du groupe interne, gardé comme outgroup")
         rows = [r_ for r_ in rows if r_.get("species") != og["name"]]
     if og:
+        try:   # autres génomes de la souche type de l'outgroup (matériel type NCBI)
+            oc = [summarise_report(r) for r in ncbi_type_reports(ctx, og["name"])]
+            oc = [c for c in oc if c.get("species_ncbi") == og["name"] and str(c.get("type_label", "")).startswith("TYPE_MATERIAL")]
+            alts_[safe_id(og["name"])] = ranked_alternatives(ctx, oc, {"assembly": og["assembly"]})
+        except Exception as e:
+            log.debug(f"[Outgroup] autres génomes : {e}")
         rows.append({"assembly": og["assembly"], "species": og["name"], "strain": og.get("strain", ""),
                      "authority": og.get("authority", ""), "acc_16S": og.get("accession_16S", ""),
                      "role": "outgroup", "year": "9999"})
@@ -1253,6 +1261,8 @@ def step_genomes(ctx):
         time.sleep(0.35 if not ctx.api_key else 0.1)
     df = df.loc[ok]
     df.to_csv(ctx.p("infos", "genomes_selectionnes.tsv"), sep="\t", index=False)
+    json.dump(alts_, open(ctx.p("infos", "genomes_alternatifs.json"), "w"), indent=1, default=str)
+    ctx.p("infos", "genomes_remplaces.tsv").unlink(missing_ok=True)
     log.info(f"[NCBI] {len(df)} génomes dans 01_Genomes/")
     add_user_genomes(ctx)
 
@@ -1545,6 +1555,162 @@ def table_s1_16S(ctx, gt=None, excluded_ids=()):
     return df
 
 
+def _asm_num(a):
+    m = re.search(r"GC[AF]_(\d+)", str(a or ""))
+    return m.group(1) if m else str(a)
+
+
+def ranked_alternatives(ctx, cands, chosen):
+    """Autres assemblages de la souche type, du meilleur au moins bon (même ordre que pick_best), sans la paire
+    GenBank/RefSeq du génome retenu ni les doublons GCA/GCF d'un même assemblage."""
+    seen = {_asm_num(chosen.get("assembly"))}
+    rest, out = [dict(c) for c in cands], []
+    while rest:
+        b = pick_best(rest)
+        n0 = len(rest)
+        rest = [c for c in rest if c.get("assembly") != b.get("assembly")]
+        if len(rest) == n0:   # sécurité : pick_best a renvoyé une copie modifiée
+            rest = rest[1:]
+        if _asm_num(b.get("assembly")) in seen:
+            continue
+        seen.add(_asm_num(b.get("assembly")))
+        try:
+            b = prefer_source(ctx, b)
+        except Exception:
+            pass
+        out.append(b)
+    return out
+
+
+def extract_16S_genome(ctx, gid):
+    """Copies 16S d'un génome (barrnap) -> 02_Sequences_16S_rRNA/extraites_des_genomes/<id>_16S.fasta."""
+    ext_dir = ctx.p("rrna", "extraites_des_genomes")
+    ext_dir.mkdir(exist_ok=True)
+    gf, outf, gff = genome_file(ctx, gid), ext_dir / f"{gid}_16S.fasta", ext_dir / f"{gid}.gff"
+    for f in (outf, gff, ext_dir / f"{gid}_16S_reconstructed.fasta"):
+        f.unlink(missing_ok=True)
+    if not which("barrnap"):
+        return []
+    run(f"barrnap --kingdom bac --threads {ctx.threads} --quiet '{gf}' > '{gff}'", shell=True, check=False)
+    contigs = SeqIO.to_dict(SeqIO.parse(gf, "fasta"))
+    copies = []
+    for line in open(gff):
+        f_ = line.rstrip("\n").split("\t")
+        if len(f_) < 9 or "16S" not in f_[8]:
+            continue
+        sq = contigs[f_[0]].seq[int(f_[3]) - 1:int(f_[4])]
+        if f_[6] == "-":
+            sq = sq.reverse_complement()
+        copies.append(SeqRecord(sq, id=f"{gid}_copie{len(copies) + 1}", description=f"{f_[0]}:{f_[3]}-{f_[4]}({f_[6]})"))
+    SeqIO.write(copies, outf, "fasta")
+    return copies
+
+
+def s16_verified(r, thr):
+    b = pd.to_numeric(r.get("Best identity (%)", ""), errors="coerce")
+    return pd.notna(b) and b >= thr
+
+
+def replace_unverified_genomes(ctx, S1, cand, thr):
+    """Étape discriminante (D-90) : un génome de souche type n'est gardé que si ses copies 16S correspondent au 16S
+    déposé (Sanger) de la souche type. Sinon (copies trop courtes pour être comparées, ou identité sous le seuil),
+    les autres génomes de la souche type disponibles chez NCBI sont essayés un à un ; le premier qui passe le contrôle
+    remplace le génome. S'il n'y en a aucun, le génome sera écarté des analyses génomiques (apply_16S_exclusion)."""
+    fa = ctx.p("infos", "genomes_alternatifs.json")
+    alts = json.load(open(fa)) if fa.exists() else {}
+    nmax = int(ctx.cfg.get("genome_16S_alternatives_max", 5) or 5)
+    rep_f = ctx.p("infos", "genomes_remplaces.tsv")
+    done = pd.read_csv(rep_f, sep="\t", dtype=str).fillna("").to_dict("records") if rep_f.exists() else []
+    gt = ctx.genome_table()
+    changed = False
+    for k, r in S1.iterrows():
+        if r.get("role") not in ("ingroup", "outgroup") or not str(r.get("Deposit accession", "")).strip() or s16_verified(r, thr):
+            continue
+        gid = r["id"]
+        row0 = cand[cand["id"] == gid]
+        if row0.empty:
+            continue
+        row0 = row0.iloc[0].to_dict()
+        why0 = ("only short 16S rRNA gene fragments" if pd.isna(pd.to_numeric(r.get("Best identity (%)", ""), errors="coerce"))
+                else f"best identity {r['Best identity (%)']}% with the deposited sequence")
+        if gid not in alts:   # analyse antérieure à la v1.22.1 : liste établie maintenant (D-90)
+            try:
+                sp_t = ctx.species_table()
+                ts = sp_t.loc[sp_t["species"] == row0["species"], "type_strains"]
+                ts = ts.iloc[0] if len(ts) else ""
+                cs = [summarise_report(x) for x in ncbi_type_reports(ctx, row0["species"])]
+                cs = [c for c in cs if c.get("species_ncbi") == row0["species"]
+                      and (type_strain_ok(c, ts) if ts else str(c.get("type_label", "")).startswith("TYPE_MATERIAL"))]
+                alts[gid] = ranked_alternatives(ctx, cs, row0)
+                json.dump(alts, open(fa, "w"), indent=1, default=str)
+            except Exception as e:
+                log.warning(f"[16S contrôle] autres génomes de {row0['species']} : {e}")
+                alts[gid] = []
+        tried = [a for a in alts.get(gid, []) if _asm_num(a.get("assembly")) != _asm_num(row0.get("assembly"))][:nmax]
+        if not tried:
+            log.warning(f"[16S contrôle] {row0.get('label', gid)} ({row0.get('assembly', '')}) : {why0} ; "
+                        f"aucun autre génome de la souche type chez NCBI")
+            continue
+        log.info(f"[16S contrôle] {row0.get('label', gid)} ({row0.get('assembly', '')}) : {why0} -> essai de "
+                 f"{len(tried)} autre(s) génome(s) de la souche type")
+        old_f = genome_file(ctx, gid)
+        for a in tried:
+            acc = a["assembly"]
+            tgt = genome_target(ctx, gid, acc)
+            if tgt == old_f or not download_assembly(ctx, acc, tgt):
+                continue
+            hold = old_f.with_suffix(".fasta.hold")
+            old_f.rename(hold)   # genome_file() doit trouver le candidat
+            new = dict(row0)
+            for kk, vv in a.items():
+                if kk not in ("species", "role", "id", "acc_16S", "authority", "year", "lpsn_type_strains"):
+                    new[kk] = vv
+            new["label"] = f"{new['species']} {strain_T(new.get('strain', ''))}".strip()
+            extract_16S_genome(ctx, gid)
+            t1 = table_s1_16S(ctx, pd.DataFrame([new]))
+            r1 = t1.iloc[0].to_dict() if len(t1) else {}
+            if r1 and s16_verified(r1, thr):
+                d_ = ctx.d["genomes"] / "_ecartes_controle_16S"
+                d_.mkdir(exist_ok=True)
+                hold.rename(d_ / old_f.name)
+                log.info(f"[16S contrôle] {new['label']} : {acc} retenu ({r1['Best identity (%)']}% avec {r['Deposit accession']}) "
+                         f"à la place de {row0.get('assembly', '')}")
+                done.append({"id": gid, "species": row0["species"], "old_assembly": row0.get("assembly", ""), "old_problem": why0,
+                             "new_assembly": acc, "new_strain": new.get("strain", ""), "new_identity": r1["Best identity (%)"],
+                             "deposit": r["Deposit accession"]})
+                if (gt["id"] == gid).any():
+                    for kk, vv in new.items():
+                        if kk in gt.columns:
+                            gt.loc[gt["id"] == gid, kk] = str(vv) if vv is not None else ""
+                else:   # génome écarté à une exécution précédente : remis avec le nouvel assemblage
+                    gt = pd.concat([gt, pd.DataFrame([{kk: vv for kk, vv in new.items() if kk not in ("reason", "detail")}])],
+                                   ignore_index=True).fillna("")
+                for c_ in S1.columns:
+                    if c_ in r1:
+                        S1.at[k, c_] = r1[c_]
+                changed = True
+                break
+            tgt.unlink(missing_ok=True)
+            hold.rename(old_f)
+            extract_16S_genome(ctx, gid)
+            log.info(f"[16S contrôle] {acc} : " + (f"{r1.get('Best identity (%)') or 'copies trop courtes'}"
+                                                   if r1 else "pas de copie 16S") + " -> non retenu")
+    if changed:
+        gt.to_csv(ctx.p("infos", "genomes_selectionnes.tsv"), sep="\t", index=False)
+        pd.DataFrame(done).to_csv(rep_f, sep="\t", index=False)
+        try:   # contrôle qualité des génomes remplacés
+            ctx.p("qc", "proteins").mkdir(exist_ok=True)
+            for d in done:
+                for f in ctx.p("qc", "proteins").glob(f"{d['id']}.*"):
+                    f.unlink()
+                for f in ctx.p("qc", "markers").glob(f"{d['id']}.*") if ctx.p("qc", "markers").exists() else []:
+                    f.unlink()
+            step_qc(ctx)
+        except Exception as e:
+            log.warning(f"[QC] génomes remplacés : {e}")
+    return S1
+
+
 def apply_16S_exclusion(ctx):
     """Compare le 16S déposé de chaque souche type à ses copies extraites du génome (MUSCLE) ; au-dessous du seuil,
     le génome est écarté des analyses génomiques (ANI, AAI, POCP, core génome, chimiotaxonomie). Les génomes écartés
@@ -1558,11 +1724,23 @@ def apply_16S_exclusion(ctx):
     S1 = table_s1_16S(ctx, cand[cand["role"].isin(["ingroup", "outgroup"])])
     new_ex = []
     if on and len(S1):
+        S1 = replace_unverified_genomes(ctx, S1, cand, thr)
+        gt = ctx.genome_table()
+        cand = pd.concat([gt, prev16[~prev16["id"].isin(gt["id"])]], ignore_index=True).fillna("") if len(prev16) else gt
         for _, r in S1.iterrows():
-            if r["role"] != "ingroup":
+            if r["role"] != "ingroup" or not str(r.get("Deposit accession", "")).strip():
                 continue
             b = pd.to_numeric(r["Best identity (%)"], errors="coerce")
-            if pd.notna(b) and b < thr:
+            if pd.isna(b):   # copies 16S trop courtes : le génome ne peut pas être rattaché à la souche type (D-90)
+                row = cand[cand["id"] == r["id"]].iloc[0].to_dict()
+                row.pop("reason", None); row.pop("detail", None)
+                row.update({"reason": "16S rRNA gene of the assembly could not be verified against the deposited sequence of the type strain",
+                            "detail": f"only short 16S rRNA gene fragments ({r.get('Copy length (bp)', '')} bp) in the assembly, "
+                                      f"no comparison possible with {r['Deposit accession']}; no other type-strain assembly passed the check"})
+                new_ex.append(row)
+                log.warning(f"[Génomes écartés] {row.get('label', row['species'])} ({row.get('assembly', '')}) : 16S du génome "
+                            f"non vérifiable (fragments courts) -> écarté des analyses génomiques")
+            elif b < thr:
                 row = cand[cand["id"] == r["id"]].iloc[0].to_dict()
                 row.pop("reason", None); row.pop("detail", None)
                 row.update({"reason": "16S rRNA gene of the assembly does not match the deposited sequence of the type strain",
@@ -2418,9 +2596,47 @@ def save_svg(fig, out):
         except Exception:
             pass
     fig.savefig(out, bbox_inches="tight")
+    try:
+        merge_svg_labels(out)
+    except Exception as e:
+        log.debug(f"[SVG] regroupement des étiquettes : {e}")
 
 
-def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", color="black", family=None):
+def merge_svg_labels(out):
+    """Fusionne les morceaux d'une même étiquette (nom en italique, souche, T en exposant, accession), écrits par
+    matplotlib en éléments <text> séparés, en un seul <text> à <tspan> : un bloc modifiable d'un coup dans Inkscape."""
+    svg = Path(out).read_text()
+    pat = re.compile(r'<g id="(leaf\d+)-(\d+)-([01])-(\w+)">\s*<text style="([^"]*)" x="([^"]*)" y="([^"]*)"[^>]*>(.*?)</text>\s*</g>',
+                     re.S)
+    parts = defaultdict(list)
+    for m in pat.finditer(svg):
+        parts[m.group(1)].append(m)
+    if not parts:
+        return
+    for lab, ms in parts.items():
+        ms.sort(key=lambda m: int(m.group(2)))
+        base = next((m for m in ms if m.group(4) != "sup"), ms[0])
+        bstyle = re.sub(r"font-style:\s*\w+;?\s*", "", base.group(5))
+        spans = []
+        for j, m in enumerate(ms):
+            st_, style, txt = m.group(4), m.group(5), m.group(8)
+            lead = " " if (j and m.group(3) == "1") else ""
+            if st_ == "sup":
+                fs = re.search(r"font-size:\s*([\d.]+)px", style)
+                spans.append(f'<tspan style="font-size: {fs.group(1) if fs else 8}px" baseline-shift="super">{lead}{txt}</tspan>')
+            elif st_ == "it":
+                spans.append(f'<tspan style="font-style: italic">{lead}{txt}</tspan>')
+            else:
+                spans.append(f'<tspan>{lead}{txt}</tspan>')
+        x0, y0 = ms[0].group(6), base.group(7)
+        new = f'<g id="{lab}"><text xml:space="preserve" style="{bstyle}" x="{x0}" y="{y0}">{"".join(spans)}</text></g>'
+        svg = svg.replace(ms[0].group(0), new, 1)
+        for m in ms[1:]:
+            svg = svg.replace(m.group(0), "", 1)
+    Path(out).write_text(svg)
+
+
+def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", color="black", family=None, gid=None):
     """Écrit une étiquette en plusieurs morceaux collés (italique / normal / exposant).
     direction : right (commence en x,y), left (finit en x,y), down (verticale, finit en x,y)."""
     if isinstance(parts, str):
@@ -2436,7 +2652,7 @@ def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", 
     items = [(t.lstrip(), st, fontsize * 0.32 * (len(t) - len(t.lstrip()))) for t, st in parts if t.strip()]
     seq = items if direction == "right" else list(reversed(items))
     base, prev, prev_gap = None, None, 0.0
-    for text, st, gap in seq:
+    for k_, (text, st, gap) in enumerate(seq):
         pr = props(st)
         if prev is None and st == "sup":  # exposant en premier (écriture de droite à gauche / verticale)
             up = fontsize * 0.38
@@ -2462,6 +2678,8 @@ def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", 
             t = ax.annotate(text, xy=((0.1 if st == "sup" else 0.5) if base is not None else x, 0),
                             xycoords=(base if base is not None else "data", prev), xytext=(0, -prev_gap),
                             textcoords="offset points", ha="center", va="top", **pr)
+        if gid and direction == "right":   # regroupés en un seul bloc de texte dans le SVG (save_svg, D-90)
+            t.set_gid(f"{gid}-{k_}-{1 if gap > 0 else 0}-{st}")
         prev, prev_gap = t, gap
         if st != "sup":
             base = t  # dernier morceau « normal » : sert de ligne de base / d'axe
@@ -2933,7 +3151,7 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
         lab = labels.get(t.name, t.name)
         n0 = len(ax.texts)
         draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=TREE_FS_LEAF, direction="right", weight="normal",
-                   family=TREE_FONT)
+                   family=TREE_FONT, gid=f"leaf{len(leaf_texts)}")
         leaf_texts[t.name] = list(ax.texts[n0:])
     # barre d'échelle (pas pour un cladogramme)
     if not cladogram:
@@ -5080,14 +5298,36 @@ HABITATS = [
 
 def methods_not_included_sentence(ctx, G):
     NI = not_included_table(ctx)
-    if not len(NI):
+    if not len(NI) and not ctx.p("infos", "genomes_remplaces.tsv").exists():
         return f"A type-strain genome was available for every species of the genus {G}."
+    if not len(NI):
+        NI = pd.DataFrame(columns=["Species", "Type strain", "Assembly", "Reason", "Detail"])
     miss = NI[NI["Assembly"] == "—"]
     man = NI[NI["Reason"].str.contains("manual inspection|authors", case=False)]
     bits = []
     # génomes écartés après comparaison du 16S déposé (Sanger) de la souche type avec les copies du génome (D-85)
     ex = excluded_load(ctx)
     ex16 = ex[ex["reason"].astype(str).str.startswith("16S")] if len(ex) else ex
+    rep_f = ctx.p("infos", "genomes_remplaces.tsv")
+    if rep_f.exists():   # génomes remplacés par un autre génome de la souche type (D-90)
+        RP = pd.read_csv(rep_f, sep="\t", dtype=str).fillna("")
+        if len(RP):
+            det = [f"{md_species(r['species'])} ({r['old_assembly']}: {r['old_problem']}; replaced by {r['new_assembly']}, "
+                   f"{r['new_identity']}% identity with {r['deposit']})" for _, r in RP.iterrows()]
+            bits.append("only type-strain assemblies whose 16S rRNA gene copies matched the 16S rRNA gene sequence deposited for "
+                        "the type strain (Sanger sequencing) were retained; when the first assembly failed this check, the other "
+                        "type-strain assemblies available in NCBI were tested in turn and the first one that passed was used: "
+                        + andjoin(det))
+    exv = ex16[ex16["reason"].astype(str).str.contains("could not be verified")] if len(ex16) else ex16
+    if len(exv):
+        bits.append(f"the assembl{'ies' if len(exv) > 1 else 'y'} of "
+                    + andjoin([f"{md_species(r['species'])} {strain_T(r.get('strain', ''))} ({r.get('assembly', '')})" for _, r in exv.iterrows()])
+                    + f" contained only short 16S rRNA gene fragments that could not be compared with the deposited sequence, and no "
+                      f"other type-strain assembly passed the check; {'they were' if len(exv) > 1 else 'it was'} therefore excluded "
+                      f"from the genome-based analyses (Table ⟦ST:s16⟧)")
+        miss = miss[~miss["Species"].isin(set(exv["species"]))]
+        man = man[~man["Species"].isin(set(exv["species"]))]
+        ex16 = ex16[~ex16.index.isin(exv.index)]
     if len(ex16):
         _, thr = exclude_16S_settings(ctx)
         det = []
@@ -5109,6 +5349,8 @@ def methods_not_included_sentence(ctx, G):
                     f"{tbc('reason, e.g. duplicate of another strain, contamination, wrong strain')}")
     if not bits:
         return "Species without a usable genome are listed in Table ⟦ST:notincl⟧."
+    if len(bits) == 1 and bits[0].startswith("only type-strain assemblies"):
+        return bits[0][0].upper() + bits[0][1:] + " (Table ⟦ST:s16⟧)."
     t = "; ".join(bits)
     focal_mode = ctx.p("infos", "especes_focales.txt").exists() and ctx.p("infos", "especes_focales.txt").read_text().strip()
     return (t[0].upper() + t[1:] + (". These species could not be included in the genome-based comparisons (Table ⟦ST:notincl⟧)."
