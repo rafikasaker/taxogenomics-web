@@ -2403,7 +2403,24 @@ def accession_genome(r):
     return "local genome" if r.get("role", "") == "outgroup" else "pending"
 
 
-def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", color="black"):
+# Police des arbres (D-89) : Times New Roman (Liberation Serif, de mêmes métriques, quand elle n'est pas installée)
+TREE_FONT = ["Times New Roman", "Liberation Serif", "DejaVu Serif"]
+TREE_FS_LEAF, TREE_FS_SUPPORT = 12, 9
+
+
+def save_svg(fig, out):
+    """SVG entièrement vectoriel : texte éditable (svg.fonttype none) et aucune image intégrée
+    (matplotlib pixellise sinon les dégradés des barres de couleur et les grands maillages)."""
+    for a in fig.findobj():
+        try:
+            if a.get_rasterized():
+                a.set_rasterized(False)
+        except Exception:
+            pass
+    fig.savefig(out, bbox_inches="tight")
+
+
+def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", color="black", family=None):
     """Écrit une étiquette en plusieurs morceaux collés (italique / normal / exposant).
     direction : right (commence en x,y), left (finit en x,y), down (verticale, finit en x,y)."""
     if isinstance(parts, str):
@@ -2412,7 +2429,8 @@ def draw_parts(ax, x, y, parts, fontsize=7, direction="right", weight="normal", 
 
     def props(st):
         return dict(fontsize=fontsize * (0.7 if st == "sup" else 1), fontstyle="italic" if st == "it" else "normal",
-                    fontweight=weight, color=color, rotation=rot, clip_on=False, annotation_clip=False)
+                    fontweight=weight, color=color, rotation=rot, clip_on=False, annotation_clip=False,
+                    **({"fontfamily": family} if family else {}))
 
     # les espaces en début de morceau sont remplacés par un décalage fixe (le SVG les supprime)
     items = [(t.lstrip(), st, fontsize * 0.32 * (len(t) - len(t.lstrip()))) for t, st in parts if t.strip()]
@@ -2552,7 +2570,7 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out_png))
     fig.savefig(out_png.with_suffix(".pdf"), bbox_inches="tight")
-    fig.savefig(out_png.with_suffix(".svg"), bbox_inches="tight")  # modifiable dans Inkscape (texte éditable)
+    save_svg(fig, out_png.with_suffix(".svg"))  # modifiable dans Inkscape (texte éditable)
     plt.close(fig)
     return ids
 
@@ -2893,8 +2911,8 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
 
     calc_y(tree.root)
     maxd = max(depths.values())
-    fig_h = max(4, 0.42 * n + 1.0)  # espacement des feuilles comme sur les figures de référence
-    fig, ax = plt.subplots(figsize=(9, fig_h))
+    fig_h = max(4, 0.34 * n + 1.2)  # interligne adapté aux noms en 12 pt
+    fig, ax = plt.subplots(figsize=(10, fig_h))
     highlight = set(highlight or [])
     for c in tree.find_clades():
         x, y = depths[c], ypos[c]
@@ -2908,12 +2926,14 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
                 v = main * 100 if support_kind == "sh" and main <= 1.0 else main
                 if v >= min_support:
                     show = txt if support_kind == "iqtree" else (f"{v:.0f}" if support_kind != "sh" else f"{main:.2f}")
-                    ax.text(x - maxd * 0.005, y - 0.12, show, fontsize=6, ha="right", va="bottom", color="#333333")
+                    ax.text(x - maxd * 0.005, y - 0.12, show, fontsize=TREE_FS_SUPPORT, fontfamily=TREE_FONT, ha="right",
+                            va="bottom", color="#333333")
     leaf_texts = {}
     for t in terms:
         lab = labels.get(t.name, t.name)
         n0 = len(ax.texts)
-        draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=8, direction="right", weight="normal")
+        draw_parts(ax, depths[t] + maxd * 0.012, ypos[t], lab, fontsize=TREE_FS_LEAF, direction="right", weight="normal",
+                   family=TREE_FONT)
         leaf_texts[t.name] = list(ax.texts[n0:])
     # barre d'échelle (pas pour un cladogramme)
     if not cladogram:
@@ -2924,7 +2944,7 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
                 break
         y0 = n + 0.5
         ax.plot([0, sb], [y0, y0], color="black", lw=1)
-        ax.text(sb / 2, y0 + 0.35, f"{sb:g}", ha="center", va="top", fontsize=7)
+        ax.text(sb / 2, y0 + 0.35, f"{sb:g}", ha="center", va="top", fontsize=TREE_FS_SUPPORT, fontfamily=TREE_FONT)
         Path(out_png).with_suffix(".scale.txt").write_text(f"{sb:g}")  # pour la légende (Bar, x substitutions…)
     else:
         Path(out_png).with_suffix(".scale.txt").write_text("cladogram")
@@ -2942,7 +2962,7 @@ def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", mi
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out_png))
     fig.savefig(Path(out_png).with_suffix(".pdf"), bbox_inches="tight")
-    fig.savefig(Path(out_png).with_suffix(".svg"), bbox_inches="tight")  # modifiable dans Inkscape (texte éditable)
+    save_svg(fig, Path(out_png).with_suffix(".svg"))  # modifiable dans Inkscape (texte éditable)
     plt.close(fig)
 
 
@@ -4231,7 +4251,34 @@ def ncbi_report_cached(ctx, acc):
     gc_ = reps[0].get("annotation_info", {}).get("stats", {}).get("gene_counts", {})
     s["pseudogenes"] = gc_.get("pseudogene", "")
     s["noncoding"] = gc_.get("non_coding", "")
+    s["annot_src"] = "GenBank" if acc.startswith("GCA_") else "RefSeq"
+    # assemblage GenBank non annoté : nombres de l'annotation PGAP de l'assemblage RefSeq jumeau (D-89)
+    pair = str(s.get("paired") or "")
+    if str(s.get("genes", "")) in ("", "None") and acc.startswith("GCA_") and pair.startswith("GCF_"):
+        rs = ncbi_report_cached(ctx, pair)
+        if str(rs.get("genes", "")) not in ("", "None"):
+            s["genes"], s["cds"], s["annot_src"] = rs["genes"], rs.get("cds", ""), "RefSeq"
+        for k in ("checkm_completeness", "checkm_contamination"):
+            if str(s.get(k, "")) in ("", "None") and str(rs.get(k, "")) not in ("", "None"):
+                s[k] = rs[k]
     return s
+
+
+def user_public_acc(r):
+    """Numéro GCA/GCF d'une souche de l'utilisateur déjà déposée (indiqué ou dans le nom du fichier), sinon ""."""
+    for v in (r.get("acc_genome", ""), r.get("assembly", ""), r.get("label", "")):
+        m = re.search(r"GC[AF]_\d+\.\d+", str(v or ""))
+        if m:
+            return m.group(0)
+    return ""
+
+
+def annot_counts(rep_):
+    """(gènes, CDS) de l'annotation NCBI ; « N (RefSeq) » quand ils viennent de l'assemblage RefSeq (D-89)."""
+    g, c = str(rep_.get("genes", "") or ""), str(rep_.get("cds", "") or "")
+    if rep_.get("annot_src") == "RefSeq" and str(rep_.get("assembly", "")).startswith("GCA_"):
+        g, c = (f"{g} (RefSeq)" if g else ""), (f"{c} (RefSeq)" if c else "")
+    return g, c
 
 
 def table1_rows(ctx, D, order):
@@ -4246,13 +4293,21 @@ def table1_rows(ctx, D, order):
             size = st.get("size_bp", r.get("size_bp", ""))
             gc = st.get("gc", r.get("gc", ""))
             acc16, len16 = (str(r.get("acc_16S", "") or "") or "pending"), (str(len(seq)) if seq is not None else "n.d.")
-            asm, level = (str(r.get("acc_genome", "") or "") or "pending"), "Contig"
-            genes = "n.d."
+            pub = user_public_acc(r)
+            asm, level = (pub or str(r.get("acc_genome", "") or "") or "pending"), "Contig"
+            rep_ = ncbi_report_cached(ctx, pub) if pub else {}
+            level = rep_.get("level") or level
+            genes, cds = annot_counts(rep_)
+            genes = genes or "n.d."
             Q = qc_load(ctx).get(i) or {}
-            comp = fnum(Q.get("completeness"), 2) if Q.get("completeness") is not None else "n.d."
-            cont = fnum(Q.get("contamination"), 2) if Q.get("contamination") is not None else "n.d."
+            if str(rep_.get("checkm_completeness", "")) not in ("", "None"):   # CheckM publié par NCBI (D-89)
+                comp, cont = fnum(rep_["checkm_completeness"], 2), fnum(rep_.get("checkm_contamination", 0) or 0, 2)
+            else:
+                comp = fnum(Q.get("completeness"), 2) if Q.get("completeness") is not None else "n.d."
+                cont = fnum(Q.get("contamination"), 2) if Q.get("contamination") is not None else "n.d."
             faa = ctx.p("qc", "proteins", f"{i}.faa")
-            cds = f"{n_proteins(faa)}†" if faa.exists() else "n.d."
+            if not cds:
+                cds = f"{n_proteins(faa)}†" if faa.exists() else "n.d."
         else:
             size, gc = r.get("size_bp", ""), r.get("gc", "")
             if str(size) in ("", "nan") or str(gc) in ("", "nan"):
@@ -4264,8 +4319,9 @@ def table1_rows(ctx, D, order):
             rep_ = ncbi_report_cached(ctx, r["assembly"])
             pick = lambda k: (r.get(k, "") if str(r.get(k, "")) not in ("", "nan") else rep_.get(k, ""))
             level = level if level != "n.d." else (rep_.get("level") or "n.d.")
-            genes = pick("genes") or "n.d."
-            cds = pick("cds") or "n.d."
+            gR, cR = annot_counts(rep_)
+            genes = (str(r.get("genes", "")) if str(r.get("genes", "")) not in ("", "nan") else gR) or "n.d."
+            cds = (str(r.get("cds", "")) if str(r.get("cds", "")) not in ("", "nan") else cR) or "n.d."
             comp, cont = fnum(pick("checkm_completeness"), 2), fnum(pick("checkm_contamination"), 2)
             Q = qc_load(ctx).get(i) or {}
             if comp in ("", "–", "nan") and Q.get("completeness") is not None:
@@ -4282,7 +4338,7 @@ def table1_rows(ctx, D, order):
         except (TypeError, ValueError):
             size_mb = "n.d."
         rows.append([label_md(D, i, novel_style=True), acc16, len16, accession_genome({"assembly": asm, "role": r["role"]}) if asm != "pending" else "pending",
-                     size_mb, level, fnum(gc, 1), str(genes).replace(".0", ""), str(cds).replace(".0", ""), comp, cont])
+                     size_mb, level, fnum(gc, 1), re.sub(r"\.0\b", "", str(genes)), re.sub(r"\.0\b", "", str(cds)), comp, cont])
         rows[-1] = [("n.d." if x in ("–", "", "nan") else x) for x in rows[-1]]
     return rows
 
@@ -4603,9 +4659,10 @@ def table_captions(D, plan, ctx=None):
     og = label_md(D, D["og"][0]) if D["og"] else ""
     cx = ", cAAI" if D.get("caai") is not None else ""
     c1 = ("16S rRNA gene and genome sequence features of the strains analysed",
-          ["\\*Quality analysis (CheckM) as reported by NCBI for public assemblies [checkm]; for the genome(s) of this study, "
-           "values from the genome quality control (CheckM2 or bac120 marker estimate). Genes and CDSs from the NCBI Prokaryotic "
-           "Genome Annotation Pipeline (PGAP) annotation of each assembly; † CDSs predicted with Prodigal (genome not yet "
+          ["\\*Quality analysis (CheckM) as reported by NCBI for public assemblies, including already deposited genomes of this "
+           "study [checkm]; for genomes not yet deposited, values from the genome quality control (CheckM2 or bac120 marker "
+           "estimate). Genes and CDSs from the NCBI Prokaryotic Genome Annotation Pipeline (PGAP) annotation of each assembly; "
+           "(RefSeq), counts from the PGAP annotation of the paired RefSeq assembly when the GenBank assembly is not annotated; † CDSs predicted with Prodigal (genome not yet "
            "annotated by PGAP); ‡ value from the genome quality control of this study (not reported by NCBI). n.d., not "
            "determined; pending, accession number to be assigned after deposition in GenBank."])
     if mode == "novel":
@@ -5856,12 +5913,14 @@ def dataset_s1_genomes(ctx, D, out):
     for i in list(D["ing"]) + [u for u in D["gt"].loc[D["gt"].role == "user", "id"] if u not in D["ing"]] + list(D["og"]):
         r = D["g"].loc[i]
         q = Q.get(i) or {}
-        rep_ = ncbi_report_cached(ctx, r.get("assembly", "")) if r["role"] != "user" else {}
+        pub = user_public_acc(r) if r["role"] == "user" else ""
+        rep_ = ncbi_report_cached(ctx, r.get("assembly", "")) if r["role"] != "user" else (ncbi_report_cached(ctx, pub) if pub else {})
+        gR, cR = annot_counts(rep_)
         rows.append({"Taxon": plain(label_md(D, i, novel_style=True)), "Role": {"user": "strain of this study", "outgroup": "outgroup"}.get(r["role"], "type strain"),
-                     "Assembly accession": r.get("assembly", "") if r["role"] != "user" else "pending",
+                     "Assembly accession": r.get("assembly", "") if r["role"] != "user" else (pub or "pending"),
                      "Assembly level": r.get("level", "") or rep_.get("level", ""),
                      "Size (bp)": q.get("size_bp", r.get("size_bp", "")), "Contigs": q.get("contigs", ""), "N50 (bp)": q.get("n50", ""),
-                     "G+C (mol%)": q.get("gc", r.get("gc", "")), "Genes (PGAP)": rep_.get("genes", ""), "CDSs (PGAP)": rep_.get("cds", ""),
+                     "G+C (mol%)": q.get("gc", r.get("gc", "")), "Genes (PGAP)": gR, "CDSs (PGAP)": cR,
                      "Completeness (%)": q.get("completeness", r.get("checkm_completeness", "")),
                      "Contamination (%)": q.get("contamination", r.get("checkm_contamination", "")),
                      "Quality method": q.get("qc_method", ""), "QC status": q.get("status", "")})
@@ -6293,7 +6352,10 @@ def step_article(ctx):
         return f"{md_species(g.loc[i, 'species'])} {g.loc[i, 'authority']}".strip()
 
     def short(i):
-        return f"{md_abbr(g.loc[i, 'species'])} {Tm(g.loc[i, 'strain2'])}".strip()
+        sp_, st_ = str(g.loc[i, 'species']), str(g.loc[i, 'strain2'] or "")
+        if st_ and st_.rstrip("T") in sp_:   # nom complet déjà porteur de la souche (génome de l'utilisateur) : pas de répétition
+            return md_abbr(sp_)
+        return f"{md_abbr(sp_)} {Tm(st_)}".strip()
 
     # ---------------- statistiques génomiques
     def gstats(i):
@@ -6838,6 +6900,7 @@ def step_article(ctx):
     except Exception as e:
         log.warning(f"[Article] Table S1 16S : {e}")
         S1 = pd.DataFrame()
+    S1_all = S1.copy()   # le tableau supplémentaire garde toutes les souches, même sans copie comparable (D-89)
     if len(S1):
         sub("Genome dataset and 16S rRNA gene sequence consistency")
         S1 = S1[pd.to_numeric(S1["Best identity (%)"], errors="coerce").notna()]
@@ -7292,7 +7355,11 @@ def step_article(ctx):
     # tableaux et jeux de données supplémentaires
     genera_s1 = andjoin(list(dict.fromkeys([f"*{g.loc[i, 'species'].split()[0]}*" for i in list(D["ing"]) + list(D["og"])])))
     stabs = []
+    S1 = S1_all
     if len(S1):
+        for c_ in ("Best identity (%)", "Best differences (n)", "Worst identity (%)", "Worst differences (n)", "Aligned length (bp)"):
+            if c_ in S1:
+                S1[c_] = S1[c_].fillna("").astype(str).replace({"": "–", "nan": "–"})
         s1rows = S1.sort_values("role", key=lambda c: c.map({"outgroup": 2}).fillna(0))
         has_rec = "Reconstructed 16S (bp)" in S1.columns and S1["Reconstructed 16S (bp)"].fillna("").astype(str).str.len().gt(0).any()
         s1cols = (["Species", "Strain", "Deposit accession", "16S copies", "Copy length (bp)"]
@@ -7321,7 +7388,13 @@ def step_article(ctx):
                         filed = re.match(r"^(.*?)(?:\s+strain|\s+16S|\s+gene|$)", ttl).group(1).strip()
                         note += (f" {md_abbr(sp_)}'s deposit ({acc_}) is filed under another designation, *{filed}*, rather "
                                  f"than the current binomial [VERIFY: earlier name of the same strain, or mismatched deposit].")
-        for _, r in S1[S1["role"] == "outgroup"].iterrows():
+        shortf = S1[S1["Best identity (%)"] == "–"]
+        if len(shortf):
+            note += (" For " + andjoin([f"*{r['Species']}* {r['Strain']}".strip() for _, r in shortf.iterrows()])
+                     + (", the assembly contains" if len(shortf) == 1 else ", the assemblies contain")
+                     + " only short 16S rRNA gene fragments (<300 bp, contig breaks within the rRNA operon) that could not be "
+                       "placed on the deposited sequence; no identity could therefore be calculated (–).")
+        for _, r in S1[(S1["role"] == "outgroup") & (S1["Best identity (%)"] != "–")].iterrows():
             note += f" *{r['Species']}* {r['Strain']}, the outgroup, matched its genome assembly at {r['Best identity (%)']}%."
         exS1 = S1[S1.get("Status", pd.Series([""] * len(S1))) == "excluded"] if "Status" in S1 else S1.iloc[0:0]
         if len(exS1):
@@ -7772,7 +7845,7 @@ def alignment_pdf_for(ctx, label="Dataset S2", figs="Fig. 3, Fig. S1 and Fig. S2
     aln = ctx.p("rrna", "Dataset_S2_alignement_16S.fasta")
     if not aln.exists():
         return
-    gt = ctx.analysis_set()
+    gt = gt_with_excluded16(ctx, ctx.analysis_set())   # y compris les souches types sans génome (D-89)
     ids = alignment_ids(ctx, gt)
     recs = list(SeqIO.parse(aln, "fasta"))
     # même alignement en FASTA avec les identifiants explicites
@@ -8665,7 +8738,7 @@ def _chemo_main_figure(ctx, Pall, Pco, cent, pco_cent, gen_arr, genus_of, querie
     fig.savefig(out, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out))
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+    save_svg(fig, out.with_suffix(".svg"))
     plt.close(fig)
 
 
@@ -9072,7 +9145,7 @@ def _chemo_dotplot(ctx, tS1, gen_arr, queries):
     fig.savefig(out, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out))
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+    save_svg(fig, out.with_suffix(".svg"))
     plt.close(fig)
 
 
@@ -9436,8 +9509,13 @@ def step_qc(ctx):
         st = fasta_stats(f)
         row = {"id": i, "label": r.get("label", i), "role": r.get("role", ""), "file": f.name, **st,
                "completeness": None, "contamination": None, "qc_method": "", "fingerprint": seq_fingerprint(f)}
+        pub = user_public_acc(r) if r.get("role") == "user" else ""
+        rep_u = ncbi_report_cached(ctx, pub) if pub else {}
         if i in cm2:
             row.update(cm2[i])
+        elif str(rep_u.get("checkm_completeness", "")) not in ("", "None"):
+            row.update({"completeness": float(rep_u["checkm_completeness"]),
+                        "contamination": float(rep_u.get("checkm_contamination") or 0), "qc_method": "NCBI (CheckM)"})
         elif r.get("role") != "user" and str(r.get("checkm_completeness", "")).strip() not in ("", "nan"):
             row.update({"completeness": float(r["checkm_completeness"]),
                         "contamination": float(r["checkm_contamination"] or 0), "qc_method": "NCBI (CheckM)"})
@@ -9876,7 +9954,7 @@ def distribution_figure(ctx, metrics, ids, out_png):
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
     save_tiff(fig, Path(out_png))
     fig.savefig(Path(out_png).with_suffix(".pdf"), bbox_inches="tight")
-    fig.savefig(Path(out_png).with_suffix(".svg"), bbox_inches="tight")
+    save_svg(fig, Path(out_png).with_suffix(".svg"))
     plt.close(fig)
     json.dump(res, open(ctx.p("ogri", "distribution_frequences.json"), "w"), indent=1)
     rows = []
@@ -10155,7 +10233,7 @@ def antismash_tables(ctx, res, gt):
         fig.savefig(out, dpi=300, bbox_inches="tight")
         save_tiff(fig, out)
         fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-        fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+        save_svg(fig, out.with_suffix(".svg"))
         plt.close(fig)
     except Exception as e:
         log.warning(f"[antiSMASH] figure non dessinée : {e}")
@@ -10583,7 +10661,7 @@ def step_cazy(ctx):
         fig.savefig(out, dpi=300, bbox_inches="tight")
         save_tiff(fig, out)
         fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-        fig.savefig(out.with_suffix(".svg"), bbox_inches="tight")
+        save_svg(fig, out.with_suffix(".svg"))
         plt.close(fig)
     except Exception as e:
         log.warning(f"[CAZymes] figure non dessinée : {e}")
