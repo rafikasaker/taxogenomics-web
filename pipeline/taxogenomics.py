@@ -529,9 +529,10 @@ def _qual(c):
 
 def pick_best(cands):
     """Choix du génome d'une souche type (tous les candidats sont du matériel type, filtre NCBI) :
-    1) le « reference genome » NCBI s'il s'agit bien de la souche type ;
-    2) sinon l'assemblage de souche type de meilleure qualité : non atypique, CheckM ≥95 % / ≤5 %, score
-       complétude − 5 × contamination, puis niveau d'assemblage, N50 et nombre de contigs."""
+    1) parmi les assemblages qui respectent les seuils CheckM (≥95 % / ≤5 %) : le niveau d'assemblage (complet >
+       chromosome > scaffold > contig), puis le moins de contigs, puis le « reference genome » NCBI, puis le score CheckM (D-92) ;
+    2) si aucun ne respecte les seuils : le « reference genome » NCBI, puis le score complétude − 5 × contamination,
+       puis le niveau d'assemblage, le N50 et le nombre de contigs."""
     def is_type(c):
         return str(c.get("type_label", "")).startswith("TYPE_MATERIAL") and "SYN" not in str(c.get("type_label", ""))
 
@@ -546,14 +547,21 @@ def pick_best(cands):
             ncont = -int(c.get("contigs") or 10 ** 6)
         except Exception:
             ncont = -10 ** 6
-        return (ref, c.get("atypical") != "yes", is_type(c), cm >= 95 and ct <= 5, round(q) if q is not None else -1e9,
-                LEVEL_RANK.get(c.get("level"), 0), int(c.get("n50") or 0), ncont, str(c.get("assembly", "")).startswith("GCA"))
+        ok = cm >= 95 and ct <= 5
+        lev = LEVEL_RANK.get(c.get("level"), 0)
+        return (c.get("atypical") != "yes", is_type(c), ok, lev if ok else 0, ncont if ok else 0, ref,
+                round(q, 1) if q is not None else -1e9, lev, int(c.get("n50") or 0), ncont,
+                str(c.get("assembly", "")).startswith("GCA"))
     best = dict(sorted(cands, key=key, reverse=True)[0])
     k = key(best)
     q = _qual(best)
-    best["selection"] = ("NCBI reference genome (type strain)" if k[0] else
-                         "best-quality type-strain assembly" + (f" (CheckM score {q:.1f})" if q is not None else "")
-                         + (f"; {len(cands)} candidates" if len(cands) > 1 else ""))
+    n_distinct = len({_asm_num(c.get("assembly")) for c in cands})
+    why = (f"{best.get('level', '')} assembly meeting the CheckM thresholds" if k[2] else
+           "NCBI reference genome (type strain)" if k[5] else "best-quality type-strain assembly")
+    if k[2] and k[5]:
+        why += ", NCBI reference genome"
+    best["selection"] = (why + (f" (CheckM score {q:.1f})" if q is not None else "")
+                         + (f"; {n_distinct} distinct type-strain assemblies" if n_distinct > 1 else ""))
     return best
 
 
