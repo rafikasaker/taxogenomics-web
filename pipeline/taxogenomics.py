@@ -966,8 +966,11 @@ def add_user_genomes(ctx):
     for f in files:
         if is_user_outgroup(f):
             continue
-        name = user_name_from_file(f)
-        gid = "USER_" + safe_id(name)
+        name_raw = user_name_from_file(f)
+        gid = "USER_" + safe_id(name_raw)   # identifiant inchangé (résultats déjà calculés)
+        # numéro GCA/GCF du nom de fichier retiré du nom de la souche : il va dans acc_genome (D-93)
+        m_acc = re.search(r"\(?\s*(GC[AF])[ _](\d+(?:\.\d+)?)\s*\)?", name_raw)
+        name = re.sub(r"\s+", " ", name_raw.replace(m_acc.group(0), " ")).strip() if m_acc else name_raw
         out = genome_file(ctx, gid)
         if f.name.lower().endswith(".gz"):
             out.write_bytes(gzip.open(f).read())
@@ -976,7 +979,8 @@ def add_user_genomes(ctx):
         st = fasta_stats(out)
         ua = user_accessions(ctx).get(f.name.lower(), {})
         rows.append({"assembly": f"(local genome: {f.name})", "species": name, "strain": "", "role": "user", "local": "oui",
-                     "year": "9999", "authority": "", "acc_16S": ua.get("acc_16S", ""), "acc_genome": ua.get("acc_genome", ""),
+                     "year": "9999", "authority": "", "acc_16S": ua.get("acc_16S", ""),
+                     "acc_genome": ua.get("acc_genome", "") or (f"{m_acc.group(1)}_{m_acc.group(2)}" if m_acc else ""),
                      "id": gid, "label": name,
                      "level": "", **{k: str(v) for k, v in st.items()}})
         log.info(f"[Mes génomes] {name} ({st['contigs']} contigs, {st['size_bp'] / 1e6:.2f} Mb, G+C {st['gc']} %)")
@@ -2568,7 +2572,11 @@ def italic_label(species, strain="", extra="", use_math=True):
         if m_sp.group(3) and not strain:
             strain = m_sp.group(3) + ("T" if m_sp.group(2) else "")
     else:
-        parts = [(sp_, "it")]
+        w_ = sp_.split()
+        if len(w_) > 2 and not strain:   # « Genre espèce SOUCHE » : seul le binôme en italique (D-93)
+            parts, strain = [(" ".join(w_[:2]), "it")], " ".join(w_[2:])
+        else:
+            parts = [(sp_, "it")]
     if strain:
         if strain.endswith("T"):
             parts += [(" " + strain[:-1], "n"), ("T", "sup")]
@@ -2586,6 +2594,9 @@ def accession_genome(r):
     a = str(r.get("assembly", ""))
     if re.match(r"^GC[AF]_\d+", a):
         return a
+    m = re.search(r"GC[AF][ _]\d+\.\d+", " ".join(str(r.get(k, "") or "") for k in ("assembly", "label", "species")))
+    if m:   # numéro déjà attribué, donné dans le nom du fichier (D-93)
+        return m.group(0).replace(" ", "_")
     return "local genome" if r.get("role", "") == "outgroup" else "pending"
 
 
@@ -2707,7 +2718,7 @@ def heat_cmap():
     return cm
 
 
-def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals=0, names=("ANI", "AAI")):
+def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals=0, names=("ANI", "AAI"), outgroup=None):
     """Heatmap indice 1 (triangle supérieur, ANI par défaut) / indice 2 (triangle inférieur, AAI par défaut),
     diagonale = 100, ordre par classification hiérarchique (UPGMA, distance euclidienne) avec dendrogramme.
     names : la paire choisie parmi ANI, AAI, cAAI et POCP (D-46)."""
@@ -2715,12 +2726,22 @@ def split_heatmap(ani, aai, labels, out_png, focal=None, title_note="", decimals
     from scipy.cluster.hierarchy import linkage, dendrogram
     focal = set(focal or [])
     ids = list(ani.index)
+    og_in = outgroup in ids and len(ids) > 3
+    if og_in:   # l'outgroup en dernier : le dendrogramme est enraciné sur lui (D-93)
+        ids = [i for i in ids if i != outgroup] + [outgroup]
     n = len(ids)
     X = ani.loc[ids, ids].copy()
     X = X.where(~X.isna(), np.nan).fillna(min(70.0, np.nanmin(X.values) if np.isfinite(np.nanmin(X.values)) else 70.0))
     for k in ids:
         X.loc[k, k] = 100.0
-    if n > 2:
+    if og_in:
+        # UPGMA du groupe interne, puis l'outgroup rattaché à la racine : première divergence du dendrogramme
+        Zi = linkage(X.values[:-1], method="average", metric="euclidean")
+        d_og = float(np.mean(np.sqrt(((X.values[:-1] - X.values[-1]) ** 2).sum(axis=1))))
+        Zi[:, :2] = np.where(Zi[:, :2] >= n - 1, Zi[:, :2] + 1, Zi[:, :2])
+        root_in = 2 * n - 3
+        Z = np.vstack([Zi, [n - 1, root_in, max(d_og, Zi[:, 2].max() * 1.15), n]])
+    elif n > 2:
         Z = linkage(X.values, method="average", metric="euclidean")
     else:
         Z = None
@@ -2999,8 +3020,9 @@ def step_ani(ctx):
     hm_labels = {i: italic_label(g_.loc[i, "species"], strain_T(g_.loc[i, "strain"]), f"({accession_genome(g_.loc[i])})")
                  for i in ids}
     focal_hm = set(gt.loc[gt.get("focal", pd.Series([""] * len(gt), index=gt.index)) == "oui", "id"])
+    og_ids = list(gt.loc[gt["role"] == "outgroup", "id"])
     split_heatmap(ani_s, aai_s, hm_labels, ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=focal_hm,
-                  decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0))
+                  decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0), outgroup=og_ids[0] if og_ids else None)
     shutil.copy(ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), ctx.p("ogri", "Heatmap_ANI_AAI.png"))
     pairs, clusters = find_candidate_clusters(ctx, ani_s, aai_s, gt)
     pp = pd.DataFrame(pairs)
@@ -3094,7 +3116,7 @@ def _draw_boxes(fig, ax, leaf_texts, ypos_leaf, boxes):
             padx = (dx1 - dx0) * 0.015
             y0, y1 = ypos_leaf[run_[0]] - 0.45, ypos_leaf[run_[-1]] + 0.45
             ax.add_patch(FancyBboxPatch((dx0 - padx, y0), (dx1 - dx0) + 2 * padx, y1 - y0,
-                                        boxstyle="square,pad=0", facecolor=col, edgecolor="none", zorder=0))
+                                        boxstyle="square,pad=0", facecolor=col, edgecolor="none", zorder=0, clip_on=False))
 
 
 def draw_tree(tree, labels, out_png, outgroup=None, support_kind="bootstrap", min_support=70,
@@ -3866,8 +3888,9 @@ def step_tygs(ctx):
             for c in t.get_terminals():
                 c.name = match_strain(c.name.replace("_", " "), gt) or c.name
             Phylo.write(t, ctx.p("fig", "Fig1_GBDP_TYGS.nwk"), "newick")
+            ogt = [x for x in gt.loc[gt["role"] == "outgroup", "id"] if x in {c.name for c in t.get_terminals()}]
             draw_tree(ctx.p("fig", "Fig1_GBDP_TYGS.nwk"), tree_labels(gt, genome_acc=True), ctx.p("fig", "Fig1_GBDP_TYGS.png"),
-                      outgroup=None, support_kind="bootstrap", min_support=50, highlight=focal)
+                      outgroup=ogt[0] if ogt else None, support_kind="bootstrap", min_support=50, highlight=focal)
             break
     log.info(f"[TYGS] {len(rows) // 2} comparaisons dDDH lues -> 04_TYGS/dDDH_TYGS_extrait.tsv")
     return "ok"
@@ -4016,6 +4039,8 @@ METHOD_REFS = {
     "ncbi_datasets": ("O'Leary NA, Cox E, Holmes JB, Anderson WR, Falk R, et al. Exploring and retrieving sequence and metadata for species across the tree of life with NCBI Datasets. Sci Data 2024;11:732.", "10.1038/s41597-024-03571-y"),
     "europepmc": ("Europe PMC Consortium. Europe PMC: a full-text literature database for the life sciences and platform for innovation. Nucleic Acids Res 2015;43:D1042–D1048.", "10.1093/nar/gku1061"),
     "barrnap": ("Seemann T. barrnap: BAsic Rapid Ribosomal RNA Predictor. https://github.com/tseemann/barrnap.", "https://github.com/tseemann/barrnap"),
+    "ezbiocloud": ("Yoon SH, Ha SM, Kwon S, Lim J, Kim Y, Seo H, Chun J. Introducing EzBioCloud: a taxonomically united database of 16S rRNA gene sequences and whole-genome assemblies. Int J Syst Evol Microbiol 2017;67:1613–1617.", "10.1099/ijsem.0.001755"),
+    "myers1988": ("Myers EW, Miller W. Optimal alignments in linear space. Comput Appl Biosci 1988;4:11–17.", "10.1093/bioinformatics/4.1.11"),
     "biopython": ("Cock PJA, Antao T, Chang JT, Chapman BA, Cox CJ, et al. Biopython: freely available Python tools for computational molecular biology and bioinformatics. Bioinformatics 2009;25:1422–1423.", "10.1093/bioinformatics/btp163"),
     "muscle5": ("Edgar RC. Muscle5: high-accuracy alignment ensembles enable unbiased assessments of sequence homology and phylogeny. Nat Commun 2022;13:6968.", "10.1038/s41467-022-34630-w"),
     "iqtree2": ("Minh BQ, Schmidt HA, Chernomor O, Schrempf D, Woodhams MD, et al. IQ-TREE 2: new models and efficient methods for phylogenetic inference in the genomic era. Mol Biol Evol 2020;37:1530–1534.", "10.1093/molbev/msaa015"),
@@ -4062,7 +4087,7 @@ METHOD_REFS = {
     "fastani": ("Jain C, Rodriguez-R LM, Phillippy AM, Konstantinidis KT, Aluru S. High throughput ANI analysis of 90K prokaryotic genomes reveals clear species boundaries. Nat Commun 2018;9:5114.", "10.1038/s41467-018-07641-9"),
     "goris2007": ("Goris J, Konstantinidis KT, Klappenbach JA, Coenye T, Vandamme P, Tiedje JM. DNA–DNA hybridization values and their relationship to whole-genome sequence similarities. Int J Syst Evol Microbiol 2007;57:81–91.", "10.1099/ijs.0.64483-0"),
     "blast": ("Camacho C, Coulouris G, Avagyan V, Ma N, Papadopoulos J, Bealer K, Madden TL. BLAST+: architecture and applications. BMC Bioinformatics 2009;10:421.", "10.1186/1471-2105-10-421"),
-    "fastaai": ("Gerhardt K, Ruiz-Perez CA, Rodriguez-R LM, Jain C, Tiedje JM, et al. FastAAI: efficient estimation of genome average amino acid identity and phylum-level relationships using tetramers of universal proteins. Nucleic Acids Res 2025;53:gkaf348.", "https://github.com/cruizperez/FastAAI"),
+    "fastaai": ("Gerhardt K, Ruiz-Perez CA, Rodriguez-R LM, Jain C, Tiedje JM, et al. FastAAI: efficient estimation of genome average amino acid identity and phylum-level relationships using tetramers of universal proteins. Nucleic Acids Res 2025;53:gkaf348.", "10.1093/nar/gkaf348"),
     "diamond": ("Buchfink B, Reuter K, Drost H-G. Sensitive protein alignments at tree-of-life scale using DIAMOND. Nat Methods 2021;18:366–368.", "10.1038/s41592-021-01101-x"),
     "konstantinidis2005": ("Konstantinidis KT, Tiedje JM. Towards a genome-based taxonomy for prokaryotes. J Bacteriol 2005;187:6258–6264.", "10.1128/JB.187.18.6258-6264.2005"),
     "scipy": ("Virtanen P, Gommers R, Oliphant TE, Haberland M, Reddy T, et al. SciPy 1.0: fundamental algorithms for scientific computing in Python. Nat Methods 2020;17:261–272.", "10.1038/s41592-019-0686-2"),
@@ -4092,7 +4117,7 @@ METHOD_REFS = {
     "sasser1990": ("Sasser M. Identification of bacteria by gas chromatography of cellular fatty acids. MIDI Technical Note 101. Newark, DE: MIDI Inc; 1990.", ""),
     "schleifer1972": ("Schleifer KH, Kandler O. Peptidoglycan types of bacterial cell walls and their taxonomic implications. Bacteriol Rev 1972;36:407–477.", "10.1128/br.36.4.407-477.1972"),
     "minnikin1984": ("Minnikin DE, O'Donnell AG, Goodfellow M, Alderson G, Athalye M, et al. An integrated procedure for the extraction of bacterial isoprenoid quinones and polar lipids. J Microbiol Methods 1984;2:233–241.", "10.1016/0167-7012(84)90018-6"),
-    "tindall2007": ("Tindall BJ, Sikorski J, Smibert RA, Krieg NR. Phenotypic characterization and the principles of comparative systematics. In: Reddy CA, Beveridge TJ, Breznak JA, Marzluf GA, Schmidt TM, et al. (editors). Methods for General and Molecular Microbiology. Washington, DC: ASM Press; 2007. pp. 330–393.", ""),
+    "tindall2007": ("Tindall BJ, Sikorski J, Smibert RA, Krieg NR. Phenotypic characterization and the principles of comparative systematics. In: Reddy CA, Beveridge TJ, Breznak JA, Marzluf GA, Schmidt TM, et al. (editors). Methods for General and Molecular Microbiology. Washington, DC: ASM Press; 2007. pp. 330–393.", "10.1128/9781555817497.ch15"),
 }
 
 TBC = "[TO BE COMPLETED]"
@@ -4286,11 +4311,31 @@ class RefBook:
             i = j + 1
         return "[" + ", ".join(out) + "]"
 
+    def doi(self, k):
+        """DOI d'une référence (D-93) : table des méthodes, sinon bibliographie (Europe PMC / Crossref), sinon DOI écrit
+        dans le texte de la référence."""
+        d = ""
+        if k in METHOD_REFS:
+            d = METHOD_REFS[k][1] or ""
+        elif self.bib is not None and k in self.bib.index and "doi" in self.bib.columns:
+            d = str(self.bib.loc[k, "doi"] or "")
+        if not d or d == "nan":
+            m = re.search(r"\b(10\.\d{4,9}/[^\s]+)", str(self.text(k) or ""))
+            d = m.group(1).rstrip(".") if m else ""
+        d = re.sub(r"^https?://(dx\.)?doi\.org/", "", d.strip())
+        return d if d.startswith("10.") else ""
+
+    def with_doi(self, k, txt):
+        d = self.doi(k)
+        if not d or d.lower() in txt.lower():
+            return txt
+        return txt.rstrip() + ("" if txt.rstrip().endswith(".") else ".") + f" doi:{d}"
+
     def listing(self):
         fmt = springer_ref if self.reflist == "springer" else (lambda s: s)
         if self.style == "authoryear":
-            return sorted((fmt(self.text(k)) for k in self.order), key=lambda s: s.lower())
-        return [f"{n}.\t{fmt(self.text(k))}" for n, k in enumerate(self.order, 1)]
+            return sorted((self.with_doi(k, fmt(self.text(k))) for k in self.order), key=lambda s: s.lower())
+        return [f"{n}.\t{self.with_doi(k, fmt(self.text(k)))}" for n, k in enumerate(self.order, 1)]
 
 
 # ---------------------------------------------------------------------
@@ -4439,6 +4484,78 @@ def ranked_by_ani(D, focal):
         w = [x for x in w if not pd.isna(x)]
         return (max(v) if v else 0, max(w) if w else 0)
     return sorted([j for j in D["ing"] if j not in focal], key=best, reverse=True)
+
+
+def md_strain_text(t):
+    """« Genre espèce SOUCHET (ACC) » -> binôme en italique (markdown), T en exposant (^{T})."""
+    w = str(t).split()
+    if len(w) < 2:
+        return str(t)
+    rest = re.sub(r"(\d|\w)T(?=\s|$)", lambda m: m.group(1) + "^{T}", " ".join(w[2:]), count=1)
+    return f"*{w[0]} {w[1]}* {rest}".strip()
+
+
+def pw16_focal(D):
+    """Souches comparées deux à deux sur le 16S (D-93) : souches à reclasser, ou souche(s) de la nouvelle espèce,
+    plus les souches de l'étude."""
+    mode = D["mode"]
+    if mode == "novel":
+        f = list(D["novel"][:1])
+    elif mode == "reclass":
+        f = list(dict.fromkeys(x for r in D["reclass"] for x in (r["senior"], r["junior"])))
+    elif mode == "member":
+        f = [D["member"][0][0]]
+    else:
+        f = []
+    users = [u for u in D["gt"].loc[D["gt"].role == "user", "id"] if u not in f]
+    return f + users
+
+
+def pw16_table(ctx, D):
+    """Similarité 16S deux à deux, méthode de l'outil EzBioCloud « Pairwise Nucleotide Sequence Alignment for Taxonomy »
+    (alignement global, identité sur la zone commune) entre les souches focales et les souches types de toutes les espèces
+    du genre (avec ou sans génome) et l'outgroup. Écrit 02_Sequences_16S_rRNA/Table_16S_pairwise_similarity.xlsx et
+    un FASTA pour vérifier chaque paire sur https://www.ezbiocloud.net/tools/pairAlign."""
+    focal = [f for f in pw16_focal(D) if rrna_seq(ctx, f) is not None]
+    if not focal:
+        return None
+    lab = {i: plain(label_md(D, i)) for i in D["g"].index}
+    refs = [i for i in list(D["ing"]) + list(D["og"]) if i not in focal]
+    src = ctx.p("rrna", "16S_sequence_sources.tsv")
+    if src.exists():   # espèces sans génome : séquence déposée de la souche type
+        S = pd.read_csv(src, sep="\t", dtype=str).fillna("")
+        for _, r in S[S["Role"].str.contains("no genome", na=False)].iterrows():
+            sp = " ".join(str(r["Strain"]).split()[:2])
+            gid = safe_id(sp)
+            if gid not in refs and ctx.p("rrna", "deposees_NCBI", f"{gid}.fasta").exists():
+                refs.append(gid)
+                lab[gid] = f"{r['Strain']} ({r.get('Accession / origin', '')})".replace(" ()", "")
+    rows, recs = [], {}
+    for j in focal + refs:
+        sq = rrna_seq(ctx, j)
+        if sq is not None:
+            recs[j] = sq
+    for j in refs + [f for f in focal]:
+        if j not in recs:
+            continue
+        row = {"Strain": lab.get(j, j), "_id": j}
+        for f in focal:
+            if f == j:
+                row[lab.get(f, f)] = "–"
+                continue
+            sim, L, dif = pair_identity(recs[f], recs[j])
+            row[lab.get(f, f)] = f"{sim:.2f}" if sim == sim else "n.d."
+            row[f"{lab.get(f, f)} (differences/positions)"] = f"{dif}/{L}" if sim == sim else ""
+        rows.append(row)
+    T = pd.DataFrame(rows)
+    key = lab.get(focal[0], focal[0])
+    T["_k"] = pd.to_numeric(T[key], errors="coerce").fillna(101)
+    T = T.sort_values("_k", ascending=False).drop(columns=["_k"])
+    T.drop(columns=["_id"]).to_excel(ctx.p("rrna", "Table_16S_pairwise_similarity.xlsx"), index=False)
+    with open(ctx.p("rrna", "EzBioCloud_pairwise_16S_sequences.fasta"), "w") as fh:
+        for j, sq in recs.items():
+            fh.write(f">{lab.get(j, j)}\n{str(sq)}\n")
+    return {"focal": focal, "labels": lab, "table": T}
 
 
 def rank_16S(ctx, D, focal):
@@ -4865,11 +4982,28 @@ def table_plan(ctx, D, rb=None):
     order1 = focal + users + others + D["og"]
     t1 = (TABLE1_TOP, TABLE1_SUB, table1_rows(ctx, D, order1))
     t4 = []
+
+    def with_users(blk, rest):
+        """Souches non types de l'étude ajoutées en lignes du Tableau 4 (D-93) : toutes pour une nouvelle espèce,
+        celles de la même grappe (ANI ≥ 90 % avec une souche du bloc) en reclassification."""
+        us = []
+        for u in users:
+            if u in blk:
+                continue
+            v = [ani_pair(D["ani"], f, u) for f in blk]
+            v = [x for x in v if not pd.isna(x)]
+            if mode != "reclass" or (v and max(v) >= 90):
+                us.append(u)
+        us.sort(key=lambda u: -max([x for x in (ani_pair(D["ani"], f, u) for f in blk) if not pd.isna(x)] or [0]))
+        return us + [o for o in rest if o not in us]
+
     if focal:
-        t4.append(table4_block(D, focal if mode != "reclass" else focal[:2], others[:nmax], D["og"], focal_rows=mode == "reclass"))
+        blk0 = focal if mode != "reclass" else focal[:2]
+        t4.append(table4_block(D, blk0, with_users(blk0, others[:nmax]), D["og"], focal_rows=mode == "reclass"))
         if mode == "reclass" and len(focal) > 2:
             for k in range(2, len(focal), 2):
-                t4.append(table4_block(D, focal[k:k + 2], ranked_by_ani(D, focal[k:k + 2])[:nmax], D["og"], focal_rows=True))
+                blk = focal[k:k + 2]
+                t4.append(table4_block(D, blk, with_users(blk, ranked_by_ani(D, blk)[:nmax]), D["og"], focal_rows=True))
     cmp_cols = (focal + others[:3]) if mode in ("novel", "member") else (focal or others[:4])
     t2 = traits_table(ctx, D, cmp_cols, TRAIT_ROWS_PHENO, rb, add_gc=True)
     pd_ = phys_table(ctx, D, cmp_cols, rb, only_diff=True, max_rows=int(ctx.cfg.get("table2_max_phys", 25)))
@@ -4897,12 +5031,14 @@ def table_captions(D, plan, ctx=None):
     if mode == "novel":
         c2 = f"Differential characteristics of strain {fl} and the type strains of the nearest recognized species of the genus {genus}"
         c3 = f"Differential chemotaxonomic characteristics of strain {fl} in comparison with the closely related type strains"
-        c4 = f"Overall genome relatedness (dDDH, ANI, AAI{cx}; %) of strain {fl} with the type strains of {genus} species"
+        c4 = (f"Overall genome relatedness (dDDH, ANI, AAI{cx}; %) of strain {fl} with the type strains of {genus} species"
+              + (" and the other strains of this study" if len(D["gt"][D["gt"].role == "user"]) > 1 else ""))
     elif mode == "reclass":
         c2 = f"Differential characteristics of the type strains of the species of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
         c4 = (f"Overall genome relatedness (dDDH, ANI, AAI{cx}; %) between the type strains studied and their closest relatives in "
-              f"the genus {genus}; the first rows give the values between the type strains proposed for reclassification")
+              f"the genus {genus}; the first rows give the values between the type strains proposed for reclassification"
+              + ("; the non-type strains of this study follow" if len(D["gt"][D["gt"].role == "user"]) else ""))
     else:
         c2 = f"Characteristics of the type strains of the genus {genus} studied"
         c3 = "Chemotaxonomic characteristics of the type strains studied"
@@ -6046,7 +6182,7 @@ NUM_TOK = re.compile(r"⟦(F|SF|T|ST|DS):([a-z0-9_]+)⟧")
 NUM_DEFAULT = {"F": ["gbdp", "heat", "ml16", "core", "chem"],
                "SF": ["nj16", "mp16", "gtdb", "tlc", "chemdot", "dist", "smash", "cazy"],
                "T": ["t1", "t2", "t3", "t4"],
-               "ST": ["s16", "notincl", "s2orig", "physall", "chemmark", "chemdisc", "smash", "smashpa", "cazy", "cazypa", "osmo"],
+               "ST": ["s16", "pw16", "notincl", "s2orig", "physall", "chemmark", "chemdisc", "smash", "smashpa", "cazy", "cazypa", "osmo"],
                "DS": ["genomes", "aln16", "chemmat"]}
 NUM_PREFIX = {"F": "", "T": "", "SF": "S", "ST": "S", "DS": "S"}
 FIG_FILES = {("F", "gbdp"): "Fig1_GBDP_TYGS", ("F", "heat"): "Fig2_Heatmap_ANI_AAI", ("F", "ml16"): "Fig3_16S_ML",
@@ -6982,6 +7118,18 @@ def step_article(ctx):
       f"tree was built with {nj16_program_text(M16, rb, v)} using {nj16_text(M16, rb)}, and the "
       f"maximum-parsimony tree with {mp16_program_text(M16, rb, v, bs)}; bootstrap values were determined based "
       f"on {bs} replications {rb.cite('felsenstein1985')}. {og_md} was used as an outgroup.", style="Paragraph")
+    try:
+        PW16 = pw16_table(ctx, D)
+    except Exception as e:
+        log.warning(f"[16S] similarités deux à deux : {e}")
+        PW16 = None
+    if PW16:
+        fl16 = andjoin([label_md(D, f) for f in PW16["focal"]])
+        P(f"Pairwise 16S rRNA gene sequence similarities between {fl16} and the type strains of all species of the genus {G} "
+          f"(including species without a sequenced genome) were calculated from global pairwise alignments over the region "
+          f"shared by both sequences, following the procedure of the EzBioCloud Pairwise Nucleotide Sequence Alignment for "
+          f"Taxonomy tool {rb.cite('ezbiocloud', 'myers1988')} (Biopython v{v.get('Biopython', '?')} {rb.cite('biopython')}; "
+          f"Table ⟦ST:pw16⟧).", style="Paragraph")
     H2("Genome sequencing and analysis ")
     if mode == "novel":
         P(f"{tbc('genomic DNA extraction, sequencing platform, read length and coverage')}. "
@@ -7015,7 +7163,8 @@ def step_article(ctx):
          f"proteins used for the core-genome phylogeny. " if D.get("caai") is not None else "")
       + V("heat", f"{HP[0]} (upper triangle) and {HP[1]} (lower triangle) values were plotted as a heatmap. Genomes were ordered "
                   f"according to the UPGMA dendrogram shown beside the heatmap, computed from the Euclidean distances between their "
-                  f"{HP[0]} profiles (the vector of {HP[0]} values of each genome against all genomes) (SciPy v{v.get('SciPy', '?')} "
+                  f"{HP[0]} profiles (the vector of {HP[0]} values of each genome against all genomes) and rooted with the outgroup "
+                  f"{og_md} (SciPy v{v.get('SciPy', '?')} "
                   f"{rb.cite('scipy')}; Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}).",
           f"A heatmap of {HP[0]} (upper triangle) and {HP[1]} (lower triangle) values was drawn with SciPy v{v.get('SciPy', '?')} "
           f"{rb.cite('scipy')} and Matplotlib v{v.get('Matplotlib', '?')} {rb.cite('matplotlib')}; genomes were ordered by a UPGMA "
@@ -7779,6 +7928,20 @@ def step_article(ctx):
                           "(GH, GT, PL, CE, AA, CBM); copy numbers are given in CAZymes_comparison.xlsx."))
         scaps.append(("Fig. ⟦SF:cazy⟧", "Number of carbohydrate-active enzyme domains of each class (GH, GT, PL, CE, AA, CBM) "
                       "predicted with run_dbcan (dbCAN3) in the genomes compared."))
+    if PW16:
+        fc = PW16["focal"]
+        T16 = PW16["table"]
+        heads = [PW16["labels"].get(f, f) for f in fc]
+        stabs.append(("Table ⟦ST:pw16⟧",
+                      "Pairwise 16S rRNA gene sequence similarity (%) between " + andjoin([label_md(D, f) for f in fc])
+                      + f" and the type strains of the species of the genus {G}, calculated by global pairwise alignment as in the "
+                      "EzBioCloud Pairwise Nucleotide Sequence Alignment for Taxonomy tool.",
+                      ["Strain"] + heads,
+                      [[md_strain_text(r["Strain"])] + [str(r.get(h, "")) + (f" ({r.get(h + ' (differences/positions)', '')})"
+                                                          if r.get(h + " (differences/positions)", "") else "") for h in heads]
+                       for _, r in T16.iterrows()],
+                      "Values in parentheses: nucleotide differences/aligned positions. –, same strain. Type strains without a "
+                      "sequenced genome are compared through their deposited 16S rRNA gene sequence."))
     if GTI:
         scaps.append(("Fig. ⟦SF:gtdb⟧", f"Phylogenomic tree inferred with GTDB-Tk v{GTI.get('version', '?')} (de novo workflow) from the "
                       f"concatenated, GTDB-masked alignment of the 120 bacterial marker proteins (bac120; {GTI.get('columns', '?')} "
@@ -7929,6 +8092,7 @@ def step_article(ctx):
         for src, key in ((ctx.p("rrna", "Dataset_S2_16S_alignment.pdf"), "DS:aln16"),
                          (ctx.p("rrna", "Dataset_S2_16S_alignment.fasta"), "DS:aln16"),
                          (ctx.p("rrna", "Dataset_S2_16S_alignment.docx"), "DS:aln16"),
+                         (ctx.p("rrna", "Table_16S_pairwise_similarity.xlsx"), "ST:pw16"),
                          (ctx.d["chemo"] / "DatasetS1_chemotax_matrix.xlsx", "DS:chemmat"),
                          (ctx.d["chemo"] / "TableS1_chemotax_markers.xlsx", "ST:chemmark"),
                          (ctx.d["chemo"] / "TableS2_discriminating_enzymes.xlsx", "ST:chemdisc"),
@@ -7981,7 +8145,7 @@ def step_article(ctx):
         except OSError:
             log.warning(f"[Article] Ancien fichier {old_.name} ouvert ailleurs : non supprimé")
     pd.DataFrame({"No.": range(1, len(rb.order) + 1), "Key": rb.order,
-                  "Reference": [rb.text(k) for k in rb.order]}).to_csv(ctx.p("article", "Manuscript_references.tsv"), sep="\t", index=False)
+                  "Reference": [rb.text(k) for k in rb.order], "DOI": [rb.doi(k) for k in rb.order]}).to_csv(ctx.p("article", "Manuscript_references.tsv"), sep="\t", index=False)
     methods_references(ctx, v, methods=(mpar, rb))
     try:
         similarity_check(ctx, out)
@@ -9632,8 +9796,7 @@ def chemo_sections(ctx, res, tS1, gen_arr, queries, target):
     P(f"Dataset S1. Chemotaxonomic gene matrix (EC number counts) of the query strain(s) and the {res['n_ref']} reference type strains.")
     H("References")
     for k_, key in enumerate(rb.order, 1):
-        doi = METHOD_REFS[key][1]
-        doc.add_paragraph(f"{k_}.\t{rb.text(key)}" + (f" DOI: {doi}." if doi and not doi.startswith("http") else ""))
+        doc.add_paragraph(f"{k_}.\t{rb.with_doi(key, rb.text(key))}")
     doc.save(ctx.d["chemo"] / "Chemotaxonomy_sections.docx")
 
 
@@ -9664,8 +9827,10 @@ def step_figures(ctx):
                   for i in keep}
         if pair[0] != "ANI":  # l'ordre des lignes suit le premier indice ; valeurs manquantes complétées pour le regroupement
             m1 = m1.copy()
+        og_ids = [i for i in keep if g_.loc[i, "role"] == "outgroup"]
         split_heatmap(m1, m2, labels, ctx.p("fig", "Fig2_Heatmap_ANI_AAI.png"), focal=set(focal),
-                      decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0), names=tuple(pair))
+                      decimals=int(ctx.cfg.get("heatmap_decimals", 0) or 0), names=tuple(pair),
+                      outgroup=og_ids[0] if og_ids else None)
         ctx.p("fig", "heatmap_pair.txt").write_text("/".join(pair))
         done.append(f"Fig2 ({pair[0]}/{pair[1]})")
     except Exception as e:
